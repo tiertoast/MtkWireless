@@ -1,0 +1,20 @@
+//
+//  PrivateSPI.pch
+//  SimpleMtkWlan
+//
+//  Created by laobamac (王孝慈) on 2026/4/3.
+//  Copyright © 2026 laobamac (王孝慈). All rights reserved.
+//
+
+#include <libkern/libkern.h>
+#include <IOKit/IOTypes.h>
+#include <machine/types.h>
+#ifdef __PRIVATE_SPI__
+typedef u_int32_t ifnet_ctl_cmd_t;
+#endif
+
+// MacKernelSDK predates Tahoe. Without this, __MAC_26_0 (the value of
+// __IO80211_TARGET) expands to 0 in #if.
+#ifndef __MAC_26_0
+#define __MAC_26_0  260000
+#endif

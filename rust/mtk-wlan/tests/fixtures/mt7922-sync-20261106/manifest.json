@@ -1,0 +1,776 @@
+{
+  "source": "/Users/andreaoregioni/Desktop/MTK_AWDL_S7NYiQ/diagnostics/airdrop-awdl-20261106-211618",
+  "transform": "none; exact retained IORegistry MTKAWDLRejectedAction bytes",
+  "frames": [
+    {
+      "file": "frame-000.bin",
+      "sha256": "bc19f2a0644ae631085e34121e3c638cf0a58c2de525445e74b5d1a9c5911fb4",
+      "length": 643,
+      "snapshots": [
+        "awdl-before.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-001.bin",
+      "sha256": "32d202ebdedc7488d60a7443aa3c40d5646317736a7cd31d30eab270ccaebc1e",
+      "length": 643,
+      "snapshots": [
+        "sample-211623.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-002.bin",
+      "sha256": "d0c6d2a0442d671dcfe051858aafa074402a3cbcc10188819eaa11f4c1a0c89a",
+      "length": 643,
+      "snapshots": [
+        "sample-211624.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-003.bin",
+      "sha256": "09e5b2097270c6ff45f79206cc9373ed1cc34cffa6c4059926417729d229253a",
+      "length": 643,
+      "snapshots": [
+        "sample-211625.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-004.bin",
+      "sha256": "0e68799d99bb7100397c324df0b47f1a3335b3206d990f1040e0c84cb77e1a1d",
+      "length": 643,
+      "snapshots": [
+        "sample-211626.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-005.bin",
+      "sha256": "1f370e6542ab34e364adab8dc6a83a969b694e39b61014b67734e4ba7e1ea6de",
+      "length": 643,
+      "snapshots": [
+        "sample-211627.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-006.bin",
+      "sha256": "1a111aabcbd926145c0ae65bc2078a069ba5ec8067612437b19287d2a6c73251",
+      "length": 643,
+      "snapshots": [
+        "sample-211628.plist",
+        "sample-211629.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-007.bin",
+      "sha256": "a4c64f4775f26347d042b873f728f30e7c3b2bae297bbb74d5c0dafc939893c7",
+      "length": 643,
+      "snapshots": [
+        "sample-211630.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-008.bin",
+      "sha256": "0ef3f500d9f56e6bf3aabe4368101dbb87560cff3d2cb67df9d772eb75cca256",
+      "length": 643,
+      "snapshots": [
+        "sample-211631.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-009.bin",
+      "sha256": "1dc94dbae046b20ea8dd54a52abd962d66b8d15eabc06d22ab2281e12beeea80",
+      "length": 643,
+      "snapshots": [
+        "sample-211632.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-010.bin",
+      "sha256": "b2e2c0bade4677ba4559ba1c9641e418072abcb451412faa0bc131ea8a48eece",
+      "length": 643,
+      "snapshots": [
+        "sample-211633.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-011.bin",
+      "sha256": "41e008d894801e13713fd485233652b3c4924e83f0f5941a3eff1d3188cdedd4",
+      "length": 643,
+      "snapshots": [
+        "sample-211634.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-012.bin",
+      "sha256": "7d0c115201c49a77ab2810cf8344e728162e917abc5ede6fdcb07a55ef3ddea4",
+      "length": 643,
+      "snapshots": [
+        "sample-211636.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-013.bin",
+      "sha256": "a20476988c823e7674edec9a76481e5467c3b450f8b83e5a23b629828adca8bb",
+      "length": 643,
+      "snapshots": [
+        "sample-211637.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-014.bin",
+      "sha256": "895e772e91d3d7a566c568f74ad407b8e97c1d693de80f37e25545974e7478e5",
+      "length": 643,
+      "snapshots": [
+        "sample-211638.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-015.bin",
+      "sha256": "1020155aa8f66c77fd4644bfb420b9027a1b3195f24b565bb987154aaed05e6a",
+      "length": 643,
+      "snapshots": [
+        "sample-211639.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-016.bin",
+      "sha256": "24d0aaa11e8dbf8174aa8f3d7973ab1ef0465ee536991d08a66ba9e9f02f935b",
+      "length": 643,
+      "snapshots": [
+        "sample-211640.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-017.bin",
+      "sha256": "787571ca77201478772cdb1bc70b23a67c4a327a4f1a31f8cdc74efbe5a91b1e",
+      "length": 643,
+      "snapshots": [
+        "sample-211641.plist"
+      ],
+      "tlv4_tail": "8124"
+    },
+    {
+      "file": "frame-018.bin",
+      "sha256": "7d6ead9cde3927522ae129ad0c1e74bfcd07f9225b5d1e1fde68fb6b6cfad91a",
+      "length": 643,
+      "snapshots": [
+        "sample-211642.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-019.bin",
+      "sha256": "d76de17e84a20c3196e901643716a26b53af59945d3425e5f33fba672eda7ec7",
+      "length": 643,
+      "snapshots": [
+        "sample-211643.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-020.bin",
+      "sha256": "833af995a0340fe3c06a6cfd413d7dc6a9de7984715826a01e4270f3698b6ac3",
+      "length": 643,
+      "snapshots": [
+        "sample-211644.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-021.bin",
+      "sha256": "39b903c8526e132bd0233c1be4c49f5a7d2b17f532278351f21916c6f0bd05db",
+      "length": 643,
+      "snapshots": [
+        "sample-211645.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-022.bin",
+      "sha256": "53ffdc5d0ba1c0860f838ff2db8441b0b4428ba4ff7f9a29b1ba505c76c6a77e",
+      "length": 643,
+      "snapshots": [
+        "sample-211646.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-023.bin",
+      "sha256": "bd02db694958c2d11801d540beff10c49425abf3da386ca50582b7288ef7e6cc",
+      "length": 643,
+      "snapshots": [
+        "sample-211647.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-024.bin",
+      "sha256": "5d00cf000ef1eb99a163bf66858ecb175e73eb6ed5dca6fd3e901bc7834ae68b",
+      "length": 643,
+      "snapshots": [
+        "sample-211648.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-025.bin",
+      "sha256": "2d58e9e772fcdad3312bbfb5b9593fc2ee835f1b96354354d84a6139d904566d",
+      "length": 643,
+      "snapshots": [
+        "sample-211649.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-026.bin",
+      "sha256": "9d203f986396e4ff95c4d00abb234adfa3d7b36e6d55e96aba7e6120d980da05",
+      "length": 643,
+      "snapshots": [
+        "sample-211650.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-027.bin",
+      "sha256": "9164d7e27a2f7328c48cba02bb94df4928d7bea22ac1a7a545a0ed66aad887d3",
+      "length": 643,
+      "snapshots": [
+        "sample-211651.plist",
+        "sample-211652.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-028.bin",
+      "sha256": "95406fcbd0c36b5732c4ac28ff2db729f6b49666683e5f5184028b06a364e799",
+      "length": 643,
+      "snapshots": [
+        "sample-211653.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-029.bin",
+      "sha256": "296f14d7d85039e04d191494edb5e4dce66ce6038afe28fc423668f351e4c4cb",
+      "length": 643,
+      "snapshots": [
+        "sample-211654.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-030.bin",
+      "sha256": "4c0f09baaedcc3643932e7bd9f205d14706ff958fb04a966e394e2fee7736970",
+      "length": 643,
+      "snapshots": [
+        "sample-211655.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-031.bin",
+      "sha256": "fe5f03b666cb74ad59b2afefcbade0691b35bcca2f78fb8632c0e045101870ae",
+      "length": 643,
+      "snapshots": [
+        "sample-211656.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-032.bin",
+      "sha256": "d4ddcd298932e2084fc12ad4b227b3f5830863821e3f8c916c92ee13a8b79a18",
+      "length": 643,
+      "snapshots": [
+        "sample-211657.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-033.bin",
+      "sha256": "d5f5e6ec1bbbea70f7050305006d69b6ee677016e39d4b5eca37ac1d7a1b87e2",
+      "length": 643,
+      "snapshots": [
+        "sample-211658.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-034.bin",
+      "sha256": "62ffd77ddb096e95f596671ee93037aede1fc3ac2b0e0dc6b05281cc9fa9981c",
+      "length": 643,
+      "snapshots": [
+        "sample-211659.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-035.bin",
+      "sha256": "10b35e6b2a79c1553186f7dcaaee045a3c7950595f7d76a9ec422a1e57e5de17",
+      "length": 643,
+      "snapshots": [
+        "sample-211700.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-036.bin",
+      "sha256": "ffac21ddaaa469624ed5b8de10bdb13122d04dd9b7472da1f6bfe99e957f06b4",
+      "length": 643,
+      "snapshots": [
+        "sample-211701.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-037.bin",
+      "sha256": "d89f6fa37550c7d78f0b01dd4f1de7b6f93158c9a69709fed80dbe617960cc4a",
+      "length": 643,
+      "snapshots": [
+        "sample-211702.plist",
+        "sample-211703.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-038.bin",
+      "sha256": "f4ee75a0f9ac9f8b277cae9dabf9c28cb76f0ac39192edb245ed641734fb6485",
+      "length": 643,
+      "snapshots": [
+        "sample-211704.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-039.bin",
+      "sha256": "bc0f299c970443d05c113ecbe15c97278160cd4ce2a3424a04e455b11e534042",
+      "length": 643,
+      "snapshots": [
+        "sample-211705.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-040.bin",
+      "sha256": "86b1bb2bad7dd56d1a278e52a845b94260bd5d781c29774f1c445ced9562d96a",
+      "length": 643,
+      "snapshots": [
+        "sample-211706.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-041.bin",
+      "sha256": "e61bebbbcfa15f72514bf4147adac2f4faaf22c1e7d2c564199f93c9bf049b24",
+      "length": 643,
+      "snapshots": [
+        "sample-211707.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-042.bin",
+      "sha256": "0606034cb6497b127ddc17e4b507857d31d974a6ce74271e5f9bd0bc5fc53d3d",
+      "length": 643,
+      "snapshots": [
+        "sample-211708.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-043.bin",
+      "sha256": "2453a2e766d62046db5c14117d493ba8ce2a72cd93bad2113efec376a6b3e78f",
+      "length": 643,
+      "snapshots": [
+        "sample-211709.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-044.bin",
+      "sha256": "13e828e1e5ad10550177b559a9c8aa352898d44de67cd0311718f7959177fcef",
+      "length": 643,
+      "snapshots": [
+        "sample-211710.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-045.bin",
+      "sha256": "17b7ebbce36c2ed2bc84c9708e4245674268de880c0ced14c3024a58831f8ff6",
+      "length": 643,
+      "snapshots": [
+        "sample-211711.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-046.bin",
+      "sha256": "a9494af8a63c7732db3299b23c99c92dad0025dd7519e825c369af4d46e1894a",
+      "length": 643,
+      "snapshots": [
+        "sample-211712.plist",
+        "sample-211713.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-047.bin",
+      "sha256": "6a765b122191ea3494970f1d55522028c400b5cc090c002d245bcc2129d22fc1",
+      "length": 643,
+      "snapshots": [
+        "sample-211714.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-048.bin",
+      "sha256": "32ad8268f80624ef915c808bec2ee223c50456d34c12c319b7da9b3c70e56627",
+      "length": 643,
+      "snapshots": [
+        "sample-211716.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-049.bin",
+      "sha256": "2d98d018c4630da1355a83618b149dec734f69c883385a7a259436e14f4f43a0",
+      "length": 643,
+      "snapshots": [
+        "sample-211717.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-050.bin",
+      "sha256": "2a69852ce84afd4e072ef302508ba86d56249d7a26dbd2bdd80be44d8c1d40b2",
+      "length": 768,
+      "snapshots": [
+        "sample-211718.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-051.bin",
+      "sha256": "a220191a220d6c95b2a82a7621c86a3deef300b0ab10642deca2e2c38a9ea0b0",
+      "length": 768,
+      "snapshots": [
+        "sample-211719.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-052.bin",
+      "sha256": "4eb6821b0bd5d563cfb8ece3dc0b8417353e500093ceaaf30bdc9eee59d999a7",
+      "length": 768,
+      "snapshots": [
+        "sample-211720.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-053.bin",
+      "sha256": "c0703582a6255ba42776fe91361cffb9dea50e8d52e39081d343ba34773b6348",
+      "length": 768,
+      "snapshots": [
+        "sample-211721.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-054.bin",
+      "sha256": "11e4d8887412b611dd5b0987cf444430c377677da8bd4d8f276fbaa7039901a7",
+      "length": 768,
+      "snapshots": [
+        "sample-211722.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-055.bin",
+      "sha256": "1249219aed5f983382fdd2afea3e396ae535661397a59cd1f03cd8d08f24e308",
+      "length": 768,
+      "snapshots": [
+        "sample-211723.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-056.bin",
+      "sha256": "e851d83f913a99beff3d25a8181a815c22bb28c89bd3f8be6585c63ab9789bf6",
+      "length": 768,
+      "snapshots": [
+        "sample-211724.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-057.bin",
+      "sha256": "61f4a73745ba862f78d359d0ef3a5ff673931615abe77bebde9fb6c8120b8a82",
+      "length": 768,
+      "snapshots": [
+        "sample-211725.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-058.bin",
+      "sha256": "403f42c54d1d84c4b391c91be3707ec24bbef66c2d0e48d15136522d58a264a2",
+      "length": 768,
+      "snapshots": [
+        "sample-211726.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-059.bin",
+      "sha256": "c5ddbffd7ab50b12d7498b40b2078f8d5b19d67e62afdb56019a6700d253dda6",
+      "length": 768,
+      "snapshots": [
+        "sample-211727.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-060.bin",
+      "sha256": "e2b64cce23dd874393db67061407dd05aa74c13f0cb4f4ae761dd86ef11c988c",
+      "length": 768,
+      "snapshots": [
+        "sample-211728.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-061.bin",
+      "sha256": "f2ab288736dba1a57a98294a3329c75f3341f658af5dcf23f0a322a0451378a1",
+      "length": 768,
+      "snapshots": [
+        "sample-211729.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-062.bin",
+      "sha256": "477f874792bc9bc9dac05d61f0d4ee2343c54df2e567b7238ea030e9f0faec96",
+      "length": 768,
+      "snapshots": [
+        "sample-211730.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-063.bin",
+      "sha256": "6ae2e25d8e0eaedb1e809544049b519313d7e723a75ee53c9c120ebaf11d8894",
+      "length": 768,
+      "snapshots": [
+        "sample-211731.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-064.bin",
+      "sha256": "577cdda3159f876c341425ee697a49e7081efb510d1bbb129719b8dcb1f55161",
+      "length": 768,
+      "snapshots": [
+        "sample-211732.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-065.bin",
+      "sha256": "66a36b3d143042fca0c5e510342d594665448f17acf2176c5cacf2e322298e16",
+      "length": 768,
+      "snapshots": [
+        "sample-211733.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-066.bin",
+      "sha256": "845317ddbb0c5ff9ba7a59c62e589804bbdd96e0906a50c8a7b2a95646f79caa",
+      "length": 768,
+      "snapshots": [
+        "sample-211734.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-067.bin",
+      "sha256": "5fbb8f139c02a6f562a6ab3ac31d2ffe13c174e6d029e20d9b9fb504cea2c50d",
+      "length": 768,
+      "snapshots": [
+        "sample-211735.plist",
+        "sample-211736.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-068.bin",
+      "sha256": "0b54cbf6240228a9729c979690418e590618112ad79bb3dc9239da62a0a3e865",
+      "length": 768,
+      "snapshots": [
+        "sample-211737.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-069.bin",
+      "sha256": "474d5df7e83139b772473e2afaaf69fe3236eaf8eafb53b08e35e8d49828828b",
+      "length": 768,
+      "snapshots": [
+        "sample-211738.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-070.bin",
+      "sha256": "d3ba14d776780a7527141884ad103f877696d939dd21cb10e1a6328a707339e0",
+      "length": 768,
+      "snapshots": [
+        "sample-211739.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-071.bin",
+      "sha256": "2e32c68ad8c35f651d220b2554ce51db9fc2a5fcfc417bac63497e024b1f14d1",
+      "length": 768,
+      "snapshots": [
+        "sample-211740.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-072.bin",
+      "sha256": "0ce2cdf38bc2e10b8bbb0ae7090c6ac10e34f8f02591f2187c5e450635cf6a5c",
+      "length": 768,
+      "snapshots": [
+        "sample-211741.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-073.bin",
+      "sha256": "57b652613ad02a83de7da038f75ecb1bd56c73965344c9b904445bb85f5acba1",
+      "length": 768,
+      "snapshots": [
+        "sample-211742.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-074.bin",
+      "sha256": "f48c9c8da6c2bd957367967ee3f1f876fab6839db62e9fc3c65a97c30a99142d",
+      "length": 768,
+      "snapshots": [
+        "sample-211743.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-075.bin",
+      "sha256": "4a1348bbff5a518ff6aab28a703bf5ed4b449b938e3f77012a51976c47845fee",
+      "length": 768,
+      "snapshots": [
+        "sample-211744.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-076.bin",
+      "sha256": "7daeee1f0467d0e1ab3b47adb6a996a798719c5b8cf82bc13199b88d1218cf47",
+      "length": 768,
+      "snapshots": [
+        "sample-211745.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-077.bin",
+      "sha256": "1c80c8281de944c7b78fc7e977a7fbfa78998ba251221bef414d99561eb248c1",
+      "length": 768,
+      "snapshots": [
+        "sample-211746.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-078.bin",
+      "sha256": "d343f4d7b15942920843af27a69d35403786ed3310e8d2cf34e182fa2c5aa720",
+      "length": 768,
+      "snapshots": [
+        "sample-211747.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-079.bin",
+      "sha256": "6895c9586a14e185851e39693320d5cbf035e4591e1b403828400f53eb14a046",
+      "length": 768,
+      "snapshots": [
+        "sample-211748.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-080.bin",
+      "sha256": "fdbf2bba61c8de16d769767176e2c8a1e19fc08d3143918d39fef8b9f9b0dc59",
+      "length": 768,
+      "snapshots": [
+        "sample-211749.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-081.bin",
+      "sha256": "deed947e3ba43318c255e4bc52f8962ff696313e342b3e6cc344789ac93db099",
+      "length": 768,
+      "snapshots": [
+        "sample-211750.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-082.bin",
+      "sha256": "77c51680c55bc451c5340408e46b37599b0263ffe5fee4457caba51e413e3a46",
+      "length": 768,
+      "snapshots": [
+        "sample-211751.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-083.bin",
+      "sha256": "b0113f7b897969149866d839a933fd1e45f322071e87926b442f184d278572a7",
+      "length": 768,
+      "snapshots": [
+        "sample-211752.plist"
+      ],
+      "tlv4_tail": "0024"
+    },
+    {
+      "file": "frame-084.bin",
+      "sha256": "d27f48f499de88ea7b83390a8961fbc23063039e46219b5048136fdfc11a2eab",
+      "length": 768,
+      "snapshots": [
+        "awdl-after.plist"
+      ],
+      "tlv4_tail": "0024"
+    }
+  ]
+}
