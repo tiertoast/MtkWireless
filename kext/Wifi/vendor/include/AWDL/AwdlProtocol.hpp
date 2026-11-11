@@ -67,6 +67,10 @@ size_t mtk_awdl_build_addba_decline(mtkawdl::State *s, const uint8_t *request, s
 size_t mtk_awdl_refresh_action(mtkawdl::State *s, uint8_t *f, size_t n, uint64_t now);
 size_t mtk_awdl_encode_data(uint8_t *out, size_t capacity, const uint8_t *eth, size_t n, uint16_t seq);
 size_t mtk_awdl_data_header_length(const uint8_t *f, size_t n);
+bool mtk_awdl_amsdu_compatible(const uint8_t *first, size_t firstLength, const uint8_t *f, size_t n);
+size_t mtk_awdl_amsdu_length(const size_t *lengths, size_t count);
+size_t mtk_awdl_encode_amsdu(uint8_t *out, size_t capacity, const uint8_t *const *frames,
+                             const size_t *lengths, size_t count);
 bool mtk_awdl_relocate_deaggregated_header(uint8_t *f, size_t n);
 size_t mtk_awdl_data_view(const uint8_t *f, size_t n, size_t at, mtkawdl::DataView *out);
 bool mtk_awdl_valid_data_frame(const uint8_t *f, size_t n);
@@ -255,6 +259,19 @@ inline size_t encodeData(uint8_t *out,size_t capacity,const uint8_t *eth,size_t 
     return mtk_awdl_encode_data(out,capacity,eth,n,seq);
 }
 inline size_t dataHeaderLength(const uint8_t *f,size_t n) { return mtk_awdl_data_header_length(f,n); }
+// T4a: QoS A-MSDU (TID 0) of plain encodeData frames to one peer, in the
+// iOS 26/27 subframe format that dataView accepts. Limits in protocol.rs.
+constexpr unsigned amsduMaxSubframes=4;
+constexpr size_t amsduMaxLength=3839;
+inline bool amsduCompatible(const uint8_t *first,size_t firstLength,const uint8_t *f,size_t n) {
+    return mtk_awdl_amsdu_compatible(first,firstLength,f,n);
+}
+inline size_t amsduLength(const size_t *lengths,size_t count) { return mtk_awdl_amsdu_length(lengths,count); }
+inline size_t encodeAmsdu(uint8_t *out,size_t capacity,const uint8_t *const *frames,const size_t *lengths,size_t count) {
+    return mtk_awdl_encode_amsdu(out,capacity,frames,lengths,count);
+}
+// MT7921 TX_RATE word: mode at bit 6 (OFDM 1, HT 2).
+inline bool txRateIsHT(uint16_t rate) { return ((rate>>6)&3)==2; }
 // MT7921 hardware deaggregation adds two bytes after the 802.11 header.
 inline bool relocateDeaggregatedHeader(uint8_t *f,size_t n) { return mtk_awdl_relocate_deaggregated_header(f,n); }
 struct DataView {

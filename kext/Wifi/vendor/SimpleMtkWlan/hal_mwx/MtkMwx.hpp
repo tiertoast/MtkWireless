@@ -85,6 +85,9 @@ public:
     // Queue API: leave *frame owned by the caller on a transient failure;
     // clear it after successful submission or permanent rejection.
     bool awdlTxGrantSnapshot(uint8_t channel,mtkawdl::TxGrant &grant);
+    // T4a: current unicast rate-ladder word (MT7921 TX_RATE) for an AWDL
+    // peer station, or 0 when the destination has no station.
+    uint16_t awdlPeerTxRate(const uint8_t *address);
     // kIOReturnAborted with a rendezvous means DMA did not take ownership.
     IOReturn awdlTryTransmit(mbuf_t *frame, uint8_t channel,const mtkawdl::TxRendezvous *rendezvous=nullptr);
     bool awdlChannelAllowed(uint8_t channel);

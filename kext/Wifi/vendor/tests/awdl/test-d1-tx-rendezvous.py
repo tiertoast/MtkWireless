@@ -8,6 +8,9 @@ native = (root / "AirportMtkWlan/AirportMtkAwdlInterface.cpp").read_text()
 hal = (root / "SimpleMtkWlan/hal_mwx/MtkMwx.cpp").read_text()
 start = native.index("    unsigned pending=queueCount, parked=0;")
 drain = native[start:native.index("    if(!hal->awdlCanTransmit(channel))", start)]
+start = native.index("IOReturn AirportMtkAwdlInterface::transmitData(")
+start = native.index("\n{\n", start) + 1
+transmit = native[start:native.index("\n}\n", start) + 3]
 start = hal.index("static int\nmwx_dma_txwi_enqueue_locked(")
 commit = hal[start:hal.index("\n}\n", start) + 3]
 
@@ -22,7 +25,7 @@ code = r'''
 #include <AWDL/AwdlTxRendezvous.hpp>
 
 using IOReturn=int;
-constexpr auto kIOReturnSuccess=0,kIOReturnNotFound=1,kIOReturnNotReady=2,kIOReturnAborted=3;
+constexpr auto kIOReturnSuccess=0,kIOReturnNotFound=1,kIOReturnNotReady=2,kIOReturnAborted=3,kIOReturnBadArgument=4;
 uint64_t clockUS=0;
 uint64_t awdlNow(){return clockUS;}
 unsigned testGuardUS=0;
@@ -32,6 +35,15 @@ using mbuf_t=Frame *;
 void *mbuf_data(mbuf_t m){return m->bytes;}
 size_t mbuf_pkthdr_len(mbuf_t){return sizeof(Frame::bytes);}
 void mbuf_freem(mbuf_t m){delete m;}
+// T4a off: transmitData must forward every frame exactly as L7 did.
+size_t awdlAmsduMaxBytes(){return 0;}
+mbuf_t mbuf_next(mbuf_t){return nullptr;}
+size_t mbuf_len(mbuf_t){return sizeof(Frame::bytes);}
+size_t mbuf_maxlen(mbuf_t){return sizeof(Frame::bytes);}
+void mbuf_setlen(mbuf_t,size_t){assert(false);}
+void mbuf_pkthdr_setlen(mbuf_t,size_t){assert(false);}
+constexpr int MBUF_DONTWAIT=1;
+int mbuf_allocpacket(int,size_t,unsigned *,mbuf_t *){assert(false);return 1;}
 struct MockHal {
     mtkawdl::TxGrant grant;
     std::vector<unsigned> submitted;
@@ -39,6 +51,7 @@ struct MockHal {
     unsigned rejectID=0;
     uint64_t lastEnd=0;
     bool awdlCanTransmit(uint8_t){return true;}
+    uint16_t awdlPeerTxRate(const uint8_t *){assert(false);return 0;}
     bool awdlTxGrantSnapshot(uint8_t,mtkawdl::TxGrant &out){out=grant;return true;}
     IOReturn awdlTryTransmit(mbuf_t *packet,uint8_t,const mtkawdl::TxRendezvous *limit){
         auto m=*packet;
@@ -66,6 +79,11 @@ struct TestInterface {
     uint64_t addbaFailed=0,umiFailed=0,dataTxFailed=0;
     uint64_t txRendezvousDeferred=0,txRendezvousAvoided=0,txRendezvousExpired=0,txRendezvousGuarded=0;
     IOReturn umiStatus=0,dataTxStatus=0;
+    uint64_t amsduFrames=0,amsduSubframes=0,amsduBytes=0,amsduAllocFailed=0;
+    uint64_t amsduFallback=0,amsduRejected=0,amsduNotHT=0;
+    IOReturn transmitData(mbuf_t *packet,uint8_t channel,const mtkawdl::TxRendezvous &rendezvous,
+                          unsigned parked,uint64_t now,unsigned &consumed)
+''' + transmit + r'''
     mbuf_t makeFrame(const uint8_t *,size_t){assert(false);return nullptr;}
     void push(unsigned id,uint64_t expiry,const uint8_t *peer,bool action=false) {
         auto *m=new Frame{};

@@ -24,6 +24,25 @@ static unsigned awdlTxGuardUS()
     return static_cast<unsigned>(value);
 }
 
+// T4a: A-MSDU in TX for unicast AWDL data, upper bound in bytes for the
+// whole aggregate frame. Boot-arg amtk_awdl_amsdu_bytes: 0 = off (L7 TX),
+// otherwise clamped to 1600..3839 (default 3839: two full 1500-byte IPv6
+// packets; upstream's 2560 never fits two 1280-byte packets).
+static size_t awdlAmsduMaxBytes()
+{
+    static int value=-1;
+    if(value<0) {
+        int parsed=static_cast<int>(mtkawdl::amsduMaxLength);
+        if(!PE_parse_boot_argn("amtk_awdl_amsdu_bytes",&parsed,sizeof(parsed)))
+            parsed=static_cast<int>(mtkawdl::amsduMaxLength);
+        if(parsed<=0) parsed=0;
+        else if(parsed<1600) parsed=1600;
+        else if(parsed>static_cast<int>(mtkawdl::amsduMaxLength)) parsed=static_cast<int>(mtkawdl::amsduMaxLength);
+        value=parsed;
+    }
+    return static_cast<size_t>(value);
+}
+
 #define super IO80211AWDLProtocol
 OSDefineMetaClassAndStructors(AirportMtkAwdlInterface, IO80211AWDLProtocol)
 
@@ -809,6 +828,78 @@ mbuf_t AirportMtkAwdlInterface::makeFrame(const uint8_t *data,size_t length)
     memcpy(mbuf_data(m),data,length); mbuf_setlen(m,length); mbuf_pkthdr_setlen(m,length);
     return m;
 }
+// T4a: one QoS A-MSDU for this frame and the following queued frames to
+// the same peer (one channel access and one ACK instead of one per packet).
+// The HAL only takes single-segment frames, so the aggregate is one buffer.
+// Queued frames are removed only after the HAL accepted the aggregate; on
+// any other result the single frame keeps the L7 handling unchanged.
+IOReturn AirportMtkAwdlInterface::transmitData(mbuf_t *packet,uint8_t channel,
+    const mtkawdl::TxRendezvous &rendezvous,unsigned parked,uint64_t now,unsigned &consumed)
+{
+    consumed=0;
+    mbuf_t first=packet ? *packet : NULL;
+    size_t limit=awdlAmsduMaxBytes();
+    if(!first || !limit || parked>=queueCount || mbuf_next(first) || mbuf_len(first)!=mbuf_pkthdr_len(first))
+        return hal->awdlTryTransmit(packet,channel,&rendezvous);
+    const uint8_t *frames[mtkawdl::amsduMaxSubframes]={};
+    size_t lengths[mtkawdl::amsduMaxSubframes]={};
+    frames[0]=static_cast<const uint8_t *>(mbuf_data(first)); lengths[0]=mbuf_pkthdr_len(first);
+    unsigned count=1;
+    // Followers: the entries right after the removed candidate, in order.
+    for(unsigned i=parked;i<queueCount && count<mtkawdl::amsduMaxSubframes;++i) {
+        unsigned slot=(queueHead+i)%kDataQueueSize;
+        mbuf_t candidate=queue[slot];
+        if(!candidate || mbuf_next(candidate) || mbuf_len(candidate)!=mbuf_pkthdr_len(candidate) ||
+           now>=queueDeadline[slot]) break;
+        const uint8_t *f=static_cast<const uint8_t *>(mbuf_data(candidate));
+        size_t n=mbuf_pkthdr_len(candidate);
+        if(!mtkawdl::amsduCompatible(frames[0],lengths[0],f,n)) break;
+        frames[count]=f; lengths[count]=n;
+        size_t total=mtkawdl::amsduLength(lengths,count+1);
+        if(!total || total>limit) break;
+        ++count;
+    }
+    if(count<2) return hal->awdlTryTransmit(packet,channel,&rendezvous);
+    // Only at the HT rung: a 3.8 KB frame at OFDM 6 Mbps lasts ~5 ms, longer
+    // than the T2 guard, and A-MSDU in a non-HT PPDU is not what iOS sends.
+    if(!mtkawdl::txRateIsHT(hal->awdlPeerTxRate(frames[0]+4))) {
+        ++amsduNotHT;
+        return hal->awdlTryTransmit(packet,channel,&rendezvous);
+    }
+    size_t total=mtkawdl::amsduLength(lengths,count);
+    mbuf_t aggregate=NULL; unsigned chunks=1;
+    if(mbuf_allocpacket(MBUF_DONTWAIT,total,&chunks,&aggregate) || !aggregate ||
+       mbuf_next(aggregate) || mbuf_maxlen(aggregate)<total) {
+        if(aggregate) mbuf_freem(aggregate);
+        ++amsduAllocFailed;
+        return hal->awdlTryTransmit(packet,channel,&rendezvous);
+    }
+    if(mtkawdl::encodeAmsdu(static_cast<uint8_t *>(mbuf_data(aggregate)),total,frames,lengths,count)!=total) {
+        mbuf_freem(aggregate); ++amsduRejected;
+        return hal->awdlTryTransmit(packet,channel,&rendezvous);
+    }
+    mbuf_setlen(aggregate,total); mbuf_pkthdr_setlen(aggregate,total);
+    IOReturn status=hal->awdlTryTransmit(&aggregate,channel,&rendezvous);
+    if(status==kIOReturnSuccess) {
+        auto moveEntry=[this](unsigned to,unsigned from) {
+            queue[to]=queue[from]; queueTime[to]=queueTime[from]; queueDeadline[to]=queueDeadline[from];
+        };
+        for(unsigned i=1;i<count;++i) {
+            mbuf_freem(queue[(queueHead+parked)%kDataQueueSize]);
+            queueHead=mtkawdl::removeTxCandidate(queueHead,parked,kDataQueueSize,moveEntry);
+            --queueCount;
+        }
+        mbuf_freem(first); *packet=NULL;
+        consumed=count-1;
+        ++amsduFrames; amsduSubframes+=count; amsduBytes+=total;
+        return status;
+    }
+    if(aggregate) mbuf_freem(aggregate);
+    ++amsduFallback;
+    // A permanent rejection consumed only the aggregate: send the frame alone.
+    if(status==kIOReturnBadArgument) { ++amsduRejected; return hal->awdlTryTransmit(packet,channel,&rendezvous); }
+    return status;
+}
 UInt32 AirportMtkAwdlInterface::output(mbuf_t m)
 {
     if(!m) return kIOReturnOutputDropped;
@@ -989,6 +1080,14 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLTxRendezvousAvoided",txRendezvousAvoided,64);
     setProperty("MTKAWDLTxRendezvousExpired",txRendezvousExpired,64);
     setProperty("MTKAWDLTxRendezvousGuarded",txRendezvousGuarded,64);
+    setProperty("MTKAWDLAmsduMaxBytes",static_cast<uint64_t>(awdlAmsduMaxBytes()),32);
+    setProperty("MTKAWDLAmsduFrames",amsduFrames,64);
+    setProperty("MTKAWDLAmsduSubframes",amsduSubframes,64);
+    setProperty("MTKAWDLAmsduBytes",amsduBytes,64);
+    setProperty("MTKAWDLAmsduAllocFailed",amsduAllocFailed,64);
+    setProperty("MTKAWDLAmsduFallback",amsduFallback,64);
+    setProperty("MTKAWDLAmsduRejected",amsduRejected,64);
+    setProperty("MTKAWDLAmsduNotHT",amsduNotHT,64);
     setProperty("MTKAWDLTxGuardUS",static_cast<uint64_t>(awdlTxGuardUS()),32);
     setProperty("MTKAWDLUMISubmitted",umiSubmitted,64);
     setProperty("MTKAWDLUMIFailed",umiFailed,64);
@@ -1609,7 +1708,11 @@ void AirportMtkAwdlInterface::serviceInGate()
                 }
                 mbuf_freem(m); m=replacement;
             }
-            IOReturn txStatus=hal->awdlTryTransmit(&m,channel,guarded ? &rendezvous : nullptr);
+            unsigned aggregated=0;
+            IOReturn txStatus=guarded ? transmitData(&m,channel,rendezvous,parked,packetNow,aggregated) :
+                hal->awdlTryTransmit(&m,channel,nullptr);
+            // Frames sent inside an A-MSDU left the queue unvisited.
+            pending-=aggregated<pending ? aggregated : pending;
             if(unicastMI) umiStatus=txStatus; else if(!blockAck) dataTxStatus=txStatus;
             if(m && guarded && (txStatus==kIOReturnAborted || txStatus==kIOReturnNotFound)) {
                 if(txStatus==kIOReturnAborted) ++txRendezvousAvoided;

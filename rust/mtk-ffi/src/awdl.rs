@@ -174,6 +174,24 @@ export! {
         p::encode_data(bytes_mut(out, capacity), bytes(eth, n), seq)
     }
     fn mtk_awdl_data_header_length(f: *const u8, n: usize) -> usize { p::data_header_length(bytes(f, n)) }
+    fn mtk_awdl_amsdu_compatible(first: *const u8, first_n: usize, f: *const u8, n: usize) -> bool {
+        p::amsdu_compatible(bytes(first, first_n), bytes(f, n))
+    }
+    fn mtk_awdl_amsdu_length(lengths: *const usize, count: usize) -> usize {
+        if lengths.is_null() || count > p::AMSDU_MAX_SUBFRAMES { return 0; }
+        p::amsdu_length(core::slice::from_raw_parts(lengths, count))
+    }
+    fn mtk_awdl_encode_amsdu(out: *mut u8, capacity: usize, frames: *const *const u8,
+                             lengths: *const usize, count: usize) -> usize {
+        if frames.is_null() || lengths.is_null() || !(2..=p::AMSDU_MAX_SUBFRAMES).contains(&count) { return 0; }
+        let mut views: [&[u8]; p::AMSDU_MAX_SUBFRAMES] = [&[]; p::AMSDU_MAX_SUBFRAMES];
+        for (i, view) in views.iter_mut().enumerate().take(count) {
+            let f = *frames.add(i);
+            if f.is_null() { return 0; }
+            *view = bytes(f, *lengths.add(i));
+        }
+        p::encode_amsdu(bytes_mut(out, capacity), &views[..count])
+    }
     fn mtk_awdl_relocate_deaggregated_header(f: *mut u8, n: usize) -> bool { p::relocate_deaggregated_header(bytes_mut(f, n)) }
     fn mtk_awdl_data_view(f: *const u8, n: usize, at: usize, out: *mut DataView) -> usize {
         match (p::data_view(bytes(f, n), at), out.as_mut()) {

@@ -110,6 +110,16 @@ scripts/test-wifi-roam.py   # WCL roaming wire formats
   to ioreg.
 - With AWDL on, the `other_bss` RX filter lets neighbor BSS traffic in; it
   shows up as `rx drop reason=amsdu-err` with wcid 0x3ff. That is noise.
+- T4a TX A-MSDU (`transmitData`, Rust `encode_amsdu`): guarded unicast data
+  plus the following queued frames to the same peer go out as one QoS TID 0
+  A-MSDU in the iOS subframe format `data_view` accepts, only at the HT
+  rung (`MtkMwx::awdlPeerTxRate`), as one single-segment buffer (the HAL
+  rejects chains). Queued followers are removed only after the HAL takes
+  the aggregate; any other result keeps the L7 single-frame path. Limit
+  `amtk_awdl_amsdu_bytes` (default 3839, 0 = off, 1600..3839): upstream's
+  2560 never fits two 1280-byte IPv6 packets. ioreg `MTKAWDLAmsdu*`.
+  Unverified on hardware. Tests: `tests/awdl/test-t4a-amsdu.py`, Rust
+  `amsdu_*`.
 - iOS 27 AWDL data (0.1.13): non-aggregated QoS frames from the iPhone
   carry an 8-byte envelope `aa aa 03 00 00 00` + BE16 length before the AWDL
   SNAP (capture 2026-10-24 15:02: all 44 rejected frames, length = exactly

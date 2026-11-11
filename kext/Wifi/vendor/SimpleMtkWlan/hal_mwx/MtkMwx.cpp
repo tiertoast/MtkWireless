@@ -10059,6 +10059,17 @@ bool MtkMwx::awdlTxGrantSnapshot(uint8_t channel,mtkawdl::TxGrant &grant)
     return ready;
 }
 
+uint16_t MtkMwx::awdlPeerTxRate(const uint8_t *address)
+{
+    if(!address) return 0;
+    MwxAwdlCall call(com);
+    if(!call.valid()) return 0;
+    for(unsigned i=0;i<3;++i) if(com->sc_awdl_peer_used[i] &&
+        !memcmp(com->sc_awdl_peers[i].ni.ni_macaddr,address,6))
+        return com->sc_awdl_tx_status.rate(((mwx_node *)&com->sc_awdl_peers[i].ni)->wcid);
+    return 0;
+}
+
 bool MtkMwx::awdlGrantSnapshot(mtkawdl::Reservation &grant)
 {
     if(!com || !com->sc_awdl_lock) return false;

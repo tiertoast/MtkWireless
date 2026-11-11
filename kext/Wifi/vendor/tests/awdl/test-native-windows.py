@@ -100,6 +100,8 @@ struct AirportMtkAwdlInterface{
  void setProperty(const char*,const void*,unsigned){}void setProperty(const char*,const char*){}
  void publishScheduler(uint64_t){}
  mbuf_t makeFrame(const uint8_t*f,size_t n){return new Packet{{f,f+n}};}
+ // T4a off here (A-MSDU has test-t4a-amsdu.py): forward exactly as L7.
+ IOReturn transmitData(mbuf_t *m,uint8_t c,const mtkawdl::TxRendezvous &r,unsigned,uint64_t,unsigned &consumed){consumed=0;return hal->awdlTryTransmit(m,c,&r);}
  void postMessage(unsigned id,void*p,size_t n,bool){
   const auto*b=static_cast<const uint8_t*>(p);events.push_back({id,{b,b+n}});
   if(id==41&&onStart)onStart();if(id==43&&onEnd)onEnd();

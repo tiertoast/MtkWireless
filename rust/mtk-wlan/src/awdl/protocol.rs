@@ -5,7 +5,7 @@
 //! `wrapping_*` and `as` casts.
 
 use super::bytes::{at, copy, eq, fill, le16, le32, mac, put16, put32, set};
-use mtk_common::Reader;
+use mtk_common::{Reader, Writer};
 
 pub const BSSID: [u8; 6] = [0, 0x25, 0, 0xff, 0x94, 0x73];
 pub const SNAP: [u8; 8] = [0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0];
@@ -1673,6 +1673,102 @@ pub fn encode_data(out: &mut [u8], eth: &[u8], seq: u16) -> usize {
     n + 26
 }
 
+/// T4a: A-MSDU in TX. iOS 26/27 sends AWDL data as QoS A-MSDU; each
+/// subframe is DA, SA, BE length, then the RFC1042 envelope (zero OUI, BE
+/// length) before the AWDL SNAP: exactly what `data_view` accepts on RX.
+pub const AMSDU_MAX_SUBFRAMES: usize = 4;
+/// Largest A-MSDU every HT receiver must accept (HT capabilities bit 11 = 0).
+/// The kext compares it with the whole frame, so the bound is conservative.
+pub const AMSDU_MAX_LENGTH: usize = 3839;
+const AMSDU_ENVELOPE: [u8; 6] = [0xaa, 0xaa, 3, 0, 0, 0];
+
+/// Body of a plain (non-QoS) unicast AWDL IPv6 data frame as `encode_data`
+/// builds it, checked with the same bounds `data_view` applies on RX.
+fn amsdu_body(f: &[u8]) -> Option<&[u8]> {
+    if data_header_length(f) != 24 || f[0] != 8 || f[1] != 0 || !unicast(f, 4) {
+        return None;
+    }
+    let body = &f[24..];
+    if !(56..=1516).contains(&body.len())
+        || body[..8] != SNAP
+        || le16(body, 8) != 0x0403
+        || le16(body, 12) != 0
+        || body[14] != 0x86
+        || body[15] != 0xdd
+        || !valid_ipv6(&body[16..])
+    {
+        return None;
+    }
+    Some(body)
+}
+
+/// Whether `f` may join an A-MSDU that starts with `first`: both plain AWDL
+/// IPv6 data frames with the same destination, source and BSSID.
+pub fn amsdu_compatible(first: &[u8], f: &[u8]) -> bool {
+    amsdu_body(first).is_some() && amsdu_body(f).is_some() && first[4..22] == f[4..22]
+}
+
+/// Length of the QoS A-MSDU frame (header, padded subframes, no FCS) that
+/// carries frames of these lengths, or 0 when a count or length is invalid.
+pub fn amsdu_length(lengths: &[usize]) -> usize {
+    if lengths.is_empty() || lengths.len() > AMSDU_MAX_SUBFRAMES {
+        return 0;
+    }
+    let mut total = 26;
+    for (i, &n) in lengths.iter().enumerate() {
+        if !(24 + 56..=24 + 1516).contains(&n) {
+            return 0;
+        }
+        if i > 0 {
+            total += (4 - (total - 26) % 4) % 4;
+        }
+        total += 14 + AMSDU_ENVELOPE.len() + 2 + (n - 24);
+    }
+    total
+}
+
+/// QoS A-MSDU (TID 0) carrying `frames` in order, with the first frame's
+/// addresses and sequence number. Returns its length, or 0 (nothing usable
+/// written) when fewer than two frames, an incompatible frame or a short
+/// buffer.
+pub fn encode_amsdu(out: &mut [u8], frames: &[&[u8]]) -> usize {
+    if frames.len() < 2 || frames.len() > AMSDU_MAX_SUBFRAMES {
+        return 0;
+    }
+    let mut lengths = [0usize; AMSDU_MAX_SUBFRAMES];
+    for (i, f) in frames.iter().enumerate() {
+        if !amsdu_compatible(frames[0], f) {
+            return 0;
+        }
+        lengths[i] = f.len();
+    }
+    let total = amsdu_length(&lengths[..frames.len()]);
+    if total == 0 || out.len() < total {
+        return 0;
+    }
+    let mut w = Writer::new(&mut out[..total]);
+    let mut header = [0u8; 26];
+    header[..24].copy_from_slice(&frames[0][..24]);
+    header[0] = 0x88;
+    header[24] = 0x80; // TID 0, A-MSDU present
+    let mut ok = w.put(&header).is_ok();
+    for (i, f) in frames.iter().enumerate() {
+        let body = &f[24..];
+        if i > 0 {
+            let pad = (4 - (w.len() - 26) % 4) % 4;
+            ok &= w.put(&[0; 3][..pad]).is_ok();
+        }
+        let msdu = AMSDU_ENVELOPE.len() + 2 + body.len();
+        ok &= w.put(&f[4..10]).is_ok()
+            && w.put(&f[10..16]).is_ok()
+            && w.be16(msdu as u16).is_ok()
+            && w.put(&AMSDU_ENVELOPE).is_ok()
+            && w.be16(body.len() as u16).is_ok()
+            && w.put(body).is_ok();
+    }
+    if ok && w.len() == total { total } else { 0 }
+}
+
 /// 802.11 header length of an AWDL data frame (24, 26 for QoS), or 0.
 pub fn data_header_length(f: &[u8]) -> usize {
     if f.len() < 40
@@ -2318,6 +2414,106 @@ mod tests {
         frame.extend_from_slice(&((wire.len() - 24) as u16).to_be_bytes());
         frame.extend_from_slice(&wire[24..]);
         (frame, eth)
+    }
+
+    /// Ethernet IPv6 frame of `size` bytes from 2:1:2:3:4:6 to `dst`, and its
+    /// plain AWDL data frame as `encode_data` builds it for TX.
+    fn plain_frame(size: usize, seq: u16, dst: [u8; 6]) -> (Vec<u8>, Vec<u8>) {
+        let mut eth = std::vec![0; size];
+        eth[..6].copy_from_slice(&dst);
+        eth[6..12].copy_from_slice(&[2, 1, 2, 3, 4, 6]);
+        eth[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+        eth[18..20].copy_from_slice(&((size - 54) as u16).to_be_bytes());
+        for (i, b) in eth[54..].iter_mut().enumerate() {
+            *b = (i as u8) ^ (seq as u8);
+        }
+        let mut frame = std::vec![0; size + 26];
+        assert_eq!(encode_data(&mut frame, &eth, seq), frame.len());
+        (frame, eth)
+    }
+
+    const PEER: [u8; 6] = [2, 1, 2, 3, 4, 5];
+
+    #[test]
+    fn amsdu_round_trips_through_the_rx_parser() {
+        let sizes = [54usize, 74, 590, 1294, 1514];
+        let mut checked = 0;
+        for count in 2..=AMSDU_MAX_SUBFRAMES {
+            for first in 0..sizes.len() {
+                let picked: Vec<usize> = (0..count).map(|i| sizes[(first + i * 3) % sizes.len()]).collect();
+                let built: Vec<(Vec<u8>, Vec<u8>)> = picked.iter().enumerate()
+                    .map(|(i, &s)| plain_frame(s, 4000 + i as u16, PEER)).collect();
+                let frames: Vec<&[u8]> = built.iter().map(|(f, _)| f.as_slice()).collect();
+                let lengths: Vec<usize> = frames.iter().map(|f| f.len()).collect();
+                let total = amsdu_length(&lengths);
+                let mut out = std::vec![0xee; total + 7];
+                assert_eq!(encode_amsdu(&mut out, &frames), total, "sizes {picked:?}");
+                let out = &out[..total];
+                // QoS data, TID 0, A-MSDU bit, first frame's addresses and SN.
+                assert_eq!(out[0], 0x88);
+                assert_eq!(out[24], 0x80);
+                assert_eq!(out[25], 0);
+                assert_eq!(out[4..24], frames[0][4..24]);
+                assert!(valid_data_frame(out), "sizes {picked:?}");
+                let mut at_ = 26;
+                for (i, (frame, eth)) in built.iter().enumerate() {
+                    let (used, view) = data_view(out, at_).unwrap();
+                    assert_eq!(view.sequence, 4000 + i as u16);
+                    assert_eq!(&out[view.payload..view.payload + view.length], &frame[24..]);
+                    let mut decoded = std::vec![0; eth.len()];
+                    assert_eq!(decode_data_view(&mut decoded, &out[view.destination..view.destination + 6],
+                        &out[view.source..view.source + 6], &out[view.payload..view.payload + view.length]),
+                        eth.len());
+                    assert_eq!(&decoded, eth);
+                    at_ += used;
+                    checked += 1;
+                }
+                assert_eq!(at_, total);
+            }
+        }
+        assert_eq!(checked, (2 + 3 + 4) * sizes.len());
+    }
+
+    #[test]
+    fn amsdu_limit_fits_two_full_mtu_packets_only() {
+        let full = 1514 + 26;
+        assert!(amsdu_length(&[full, full]) <= AMSDU_MAX_LENGTH);
+        assert!(amsdu_length(&[full, full, full]) > AMSDU_MAX_LENGTH);
+        // Upstream's 2560-byte cap never fits two 1280-byte IPv6 packets.
+        let quic = 14 + 1280 + 26;
+        assert!(amsdu_length(&[quic, quic]) > 2560);
+        assert!(amsdu_length(&[quic, quic]) <= AMSDU_MAX_LENGTH);
+        // Padding only between subframes: 54-byte ethernet = 80-byte frame.
+        assert_eq!(amsdu_length(&[80]), 26 + 14 + 8 + 56);
+        assert_eq!(amsdu_length(&[80, 80]), 26 + 78 + 2 + 78);
+        assert_eq!(amsdu_length(&[]), 0);
+        assert_eq!(amsdu_length(&[80; AMSDU_MAX_SUBFRAMES + 1]), 0);
+        assert_eq!(amsdu_length(&[79, 80]), 0);
+        assert_eq!(amsdu_length(&[80, full + 1]), 0);
+    }
+
+    #[test]
+    fn amsdu_rejects_mixed_or_malformed_frames() {
+        let (a, _) = plain_frame(1514, 1, PEER);
+        let (b, _) = plain_frame(600, 2, PEER);
+        let (other, _) = plain_frame(600, 3, [2, 1, 2, 3, 4, 7]);
+        let mut out = std::vec![0; 8192];
+        assert_eq!(encode_amsdu(&mut out, &[&a]), 0);
+        assert_eq!(encode_amsdu(&mut out, &[&a, &b, &b, &b, &b]), 0);
+        assert_eq!(encode_amsdu(&mut out, &[&a, &other]), 0);
+        assert!(!amsdu_compatible(&a, &other));
+        assert!(amsdu_compatible(&a, &b));
+        let total = amsdu_length(&[a.len(), b.len()]);
+        assert_eq!(encode_amsdu(&mut out[..total - 1], &[&a, &b]), 0);
+        assert_eq!(encode_amsdu(&mut out[..total], &[&a, &b]), total);
+        // Already QoS, retry flag, multicast DA, damaged SNAP or IPv6 length.
+        let mutations: [(usize, u8); 6] = [(0, 0x80), (1, 0x08), (4, 1), (24, 1), (33, 1), (45, 1)];
+        for (offset, bit) in mutations {
+            let mut bad = b.clone();
+            bad[offset] ^= bit;
+            assert_eq!(encode_amsdu(&mut out, &[&a, &bad]), 0, "offset {offset}");
+            assert_eq!(encode_amsdu(&mut out, &[&bad, &a]), 0, "offset {offset}");
+        }
     }
 
     #[test]

@@ -176,6 +176,12 @@ private:
     unsigned syncRecoveryRearms=0;
     bool rearmDeferredSync();
     mbuf_t makeFrame(const uint8_t*, size_t);
+    // T4a: send a guarded unicast data frame, aggregated with the following
+    // queued frames to the same peer when possible. `parked` is the drain's
+    // deferred prefix; `consumed` returns how many queued frames were sent
+    // inside the aggregate (already removed from the queue).
+    IOReturn transmitData(mbuf_t *packet, uint8_t channel, const mtkawdl::TxRendezvous &rendezvous,
+                          unsigned parked, uint64_t now, unsigned &consumed);
     AirportMtkWlan *owner = NULL; MtkMwx *hal = NULL;
     IOTimerEventSource *timer = NULL; bool timerAdded = false, stopping = false, enabled = false;
     // Firmware commandSleep releases the controller gate. Serialize sync
@@ -232,6 +238,11 @@ private:
     uint64_t serviceTicks = 0, reserveAttempts = 0, grantObservations = 0, awStartNotifications = 0;
     uint64_t txRendezvousDeferred=0, txRendezvousAvoided=0, txRendezvousExpired=0;
     uint64_t txRendezvousGuarded=0;  // T2: refused inside the end-of-window guard
+    // T4a: A-MSDU frames/subframes/bytes sent, buffer allocations that
+    // failed, aggregates the HAL did not take (then sent or kept as single
+    // frames) and permanent rejections of an aggregate.
+    uint64_t amsduFrames=0, amsduSubframes=0, amsduBytes=0, amsduAllocFailed=0;
+    uint64_t amsduFallback=0, amsduRejected=0, amsduNotHT=0;
     uint64_t reserveWaitUS = 0, reserveMaxWaitUS = 0, reserveInvalidations = 0;
     uint32_t reserveInvalidReason = 0;
     uint32_t reserveLeadUS = mtkawdl::rocLeadUs;
