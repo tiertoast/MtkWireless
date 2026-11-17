@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / "kext/BT/Patcher.cpp").read_text()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, help="optional Tahoe x86_64 bluetoothd to check, without modifying it")
+parser.add_argument("--hid-binary", type=Path, help="optional pristine 25G332 x86_64 bluetoothd for HID hook integration")
 sanitizers = parser.add_mutually_exclusive_group()
 sanitizers.add_argument("--no-sanitize", action="store_true", help="run without ASan/UBSan when unavailable on the host")
 sanitizers.add_argument("--thread-sanitize", action="store_true", help="check concurrent patch/verification with ThreadSanitizer")
@@ -162,13 +163,15 @@ struct MachInfo {
         assert(writing == 1); writing = 0; ++writingDisables; return KERN_SUCCESS;
     }
 };
-void *leLock;
+void *leLock; bool leShimEnabled;
 int getKernelVersion() { return kernel; }
 bool checkKernelArgument(const char *name) {
     if (!strcmp(name, "-mtkbtnomsbc")) return !flag;
     if (!strcmp(name, "-mtkbtnoverifyfix")) return noVerifyFix;
     if (!strcmp(name, "-mtkbtnorpa")) return noRpa;
     if (!strcmp(name, "-mtkbtnolereadymask")) return noLeReadyMask;
+    if (!strcmp(name, "-mtkbtnophykick") || !strcmp(name, "-mtkbtnodlekick") ||
+        !strcmp(name, "-mtkbtnosdplimit")) return false;
     if (!strcmp(name, "-mtkbtanybuild")) return anyBuild;
     assert(!strcmp(name, "-mtkbtnoextadv")); return noExtAdv;
 }
@@ -214,6 +217,7 @@ void publishDeferred(thread_call_param_t, thread_call_param_t) {}
 int pathError, validations, searches;
 // The real Rust matcher, wrapped: count searches and pause after a write.
 #include "mtk_bt.h"
+#include "UsbHidScope.hpp"
 struct image_params { uint64_t untouched = 0x123456789abcdef0ULL; };
 int macResult, macCalls, vnodeRefs, fileReads;
 bool fileReadFails, execRouteFails;
@@ -340,7 +344,7 @@ struct Lilu {
         ++pageRegistrations; callback(nullptr, patcher);
     }
 } lilu;
-namespace Patcher { void init(uint32_t); void observeMsbcController(bool); }
+namespace Patcher { void init(uint32_t); void observeMsbcController(bool); void observeHidController(bool); }
 '''
 
 # After VnopVerifyArgs/VnodeOp: the APFS operations vector of the bluetoothd vnode.
@@ -408,6 +412,9 @@ void reset(int version, bool enabled, bool disableAdv, bool disableVerify = fals
     writeVerifyCode(0x70);
     msbcReady = extAdvPatchEnabled = extAdvPatchRouted = msbcPatchEnabled = false;
     noRpa = rpaPatchEnabled = rpaHelpersReady = false; bluetoothdBuild = BuildUnread; bluetoothdBuildName[0] = 0;
+    free(hidPlan); hidPlan = nullptr; hidWanted = hidReady = hidControllerScope = 0;
+    for (auto &counter : bluetoothdHidPatched) counter = 0;
+    bluetoothdHidRejected = 0; leShimEnabled = false;
     free(rpaPlan); rpaPlan = nullptr; bluetoothdImageVnode = nullptr; bluetoothdImageVid = 0;
     rpaExecRouted = rpaValidationStarted = false; rpaPlanState = RpaPlanUnread; rpaPlanRejected = 0;
     bluetoothdCommonAbi = 0; bluetoothdForeignPagesRolledBack = 0;
@@ -953,6 +960,85 @@ void verifyRaceTests() {
     assert(result == 0 && !verifyRestored && !verifyRestoreFailed);
     puts("PASS: concurrent patch/verify waits for recorded originals, including first vnode, fat offsets and untouched blocks");
 }
+void hidTests(const char *fixture) {
+    const char *btd = "/usr/sbin/bluetoothd";
+    std::ifstream input(fixture, std::ios::binary);
+    assert(input);
+    const std::vector<uint8_t> image((std::istreambuf_iterator<char>(input)), {});
+    const auto savedFixture = rpaFixture;
+    rpaFixture = image;
+    osBuild = "25G332";
+
+    static_assert(hidSupportedController(0x7922, 0x0489, 0xe0e2));
+    static_assert(hidSupportedController(0x7922, 0x13d3, 0x3610));
+    static_assert(!hidSupportedController(0x7961, 0x13d3, 0x3610));
+    static_assert(!hidSupportedController(0x7922, 0x0489, 0xe0cd));
+    static_assert(!hidSupportedController(0x7922, 0x0489, 0x3610));
+
+    for (const auto &module : kHidMt7922Modules) {
+        reset(25, false, true); Patcher::init(0);
+        leShimEnabled = true;
+        assert(!prepareRpa(btd, false) && rpaPlanState == RpaPlanDisabled);
+        assert(hidReady == 7 && patchRangeCount == 7);
+        const auto &edit = hidPlan->groups[0][0];
+        const size_t offset = edit.file_offset & ~(PAGE_SIZE - 1);
+        auto cache = image;
+        int valid = 1, tainted = 0, nx = 0;
+        csValidatePage(btd, nullptr, offset, cache.data() + offset, &valid, &tainted, &nx);
+        assert(cache == image); // Scope remains undecided until successful bring-up.
+        Patcher::observeHidController(hidSupportedController(0x7922, module.vendor, module.product));
+        csValidatePage(btd, nullptr, offset, cache.data() + offset, &valid, &tainted, &nx);
+        assert(cache[edit.file_offset] == 0xe9 && bluetoothdHidPatched[0] == 1);
+    }
+    reset(25, false, true); Patcher::init(0);
+    Patcher::observeHidController(hidSupportedController(0x7922, 0x13d3, 0x3610));
+    leShimEnabled = true;
+    assert(!prepareRpa(btd, false) && rpaPlanState == RpaPlanDisabled);
+    assert(hidReady == 7 && patchRangeCount == 7 && fileReads == 1);
+    const auto &phy = hidPlan->groups[0][0];
+    const auto &dle = hidPlan->groups[1][0];
+    const size_t page = phy.file_offset & ~(PAGE_SIZE - 1);
+    auto cache = image;
+    int valid = 1, tainted = 0, nx = 0;
+    csValidatePage(btd, nullptr, page, cache.data() + page, &valid, &tainted, &nx);
+    assert(cache[phy.file_offset] == 0xe9 && cache[dle.file_offset] == 0xe9);
+    assert(bluetoothdHidPatched[0] == 1 && bluetoothdHidPatched[1] == 1 && fileReads == 1);
+    pristine = image.data();
+    const size_t block = page & ~size_t(16383);
+    assert(verifyCall(btd, block, cache.data() + block, 16384) == 0 && verifyRestored == 1);
+    assert(patchRangeCount == 7);
+    const uint32_t vid = vnodeVersion++;
+    cache = image;
+    csValidatePage(btd, nullptr, page, cache.data() + page, &valid, &tainted, &nx);
+    assert(cache == image && bluetoothdHidPatched[0] == 1);
+    vnodeVersion = vid;
+    tainted = 1;
+    csValidatePage(btd, nullptr, page, cache.data() + page, &valid, &tainted, &nx);
+    assert(cache == image);
+    tainted = 0;
+    cache[hidPlan->groups[0][1].file_offset] ^= 1;
+    csValidatePage(btd, nullptr, page, cache.data() + page, &valid, &tainted, &nx);
+    assert(cache[phy.file_offset] == image[phy.file_offset] && cache[dle.file_offset] == 0xe9 &&
+           bluetoothdHidRejected == 1 && bluetoothdHidPatched[1] == 2);
+    Patcher::observeHidController(hidSupportedController(0x7961, 0x0489, 0xe0cd));
+    cache = image;
+    csValidatePage(btd, nullptr, page, cache.data() + page, &valid, &tainted, &nx);
+    assert(cache == image);
+
+    reset(25, false, true); Patcher::init(0);
+    memset(patchRanges, 0, sizeof(patchRanges));
+    patchRangeCount = kPatchRanges - 2;
+    assert(!prepareRpa(btd, false) && hidReady == 4 && patchRangeCount == kPatchRanges - 1);
+    reset(25, false, true); Patcher::init(0);
+    duringRead = recursiveReadValidation;
+    assert(!prepareRpa(btd, false) && !hidReady && rpaPlanState == RpaPlanLate);
+    reset(25, false, true); Patcher::init(0);
+    fileReadFails = true;
+    assert(!prepareRpa(btd, false) && !hidReady && rpaPlanState == RpaPlanReadFailed);
+    reset(25, false, true); Patcher::init(0);
+    rpaFixture = savedFixture;
+    puts("PASS: HID pre-exec reservation, native validation, APFS restore, vnode/vid, topology, capacity and independent rejection");
+}
 int main() {
     const char *fixture = std::getenv("MTK_RPA_FIXTURE"); assert(fixture);
     std::ifstream stream(fixture, std::ios::binary); assert(stream);
@@ -1039,6 +1125,7 @@ int main() {
     verifyOpTests();
     rpaTests();
     verifyRaceTests();
+    if (const char *path = std::getenv("MTK_HID_BINARY")) hidTests(path);
     if (const char *path = std::getenv("MTK_RPA_REAL_BINARY")) {
         std::ifstream input(path,std::ios::binary); assert(input);
         rpaFixture.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
@@ -1099,14 +1186,14 @@ state_start = source.index("constexpr size_t kPatchRangeMax")
 state = source[state_start:source.index("\n", source.index("uint8_t *verifyCopy;"))]
 site_table = source[source.index("enum PatchFeature : uint8_t"):source.index("bool siteScopeAllows(")]
 rpa_state = source[source.index("mach_vm_address_t orgMacVnodeCheckExec;"):source.index("// -mtkbtanybuild:")]
-forward = "bool patchBluetoothdPage(void *data);\nSInt32 readBluetoothdBuild();\nint32_t applyRpaPage(vnode_t, uint64_t, void *, int *, int *, int *);\n"
+forward = "bool patchBluetoothdPage(void *data);\nSInt32 readBluetoothdBuild();\nint32_t applyRpaPage(vnode_t, uint64_t, void *, int *, int *, int *);\nbool applyHidPage(vnode_t, uint64_t, void *, const int *, const int *, const int *);\n"
 wrappers = forward + "\n\n".join(function(name) for name in (
     "bool isMsbcReady()", "void recordPatchRange(", "void recordPageDiff(", "void restorePatchedPageLocked(", "static __attribute__((noinline)) bool isBluetoothdPath(", "bool isBluetoothd(",
     "uint32_t decodeVnodeOpsOffset(", "void noteVerifyFailure(", "template <typename Verify>\nerrno_t verifyBluetoothdBlock(",
     "int verifyOp(void *arg)", "void installVerifyOp(", "void csValidatePage(", "SInt32 readBluetoothdBuild()",
     "bool siteScopeAllows(", "bool commonFeatureAllowed(", "bool featureWanted(", "bool featureOn(", "bool patchBluetoothdPage(void *data)\n{",
-    "int readRpaImage(", "uint32_t validateCommonImage(", "int macVnodeCheckExec(", "int32_t applyRpaPage(", "void processPatcher(",
-    "void Patcher::observeMsbcController(", "void Patcher::init("))
+    "int readRpaImage(", "uint32_t validateCommonImage(", "bool reserveHidGroup(", "int macVnodeCheckExec(", "int32_t applyRpaPage(", "bool applyHidPage(", "void processPatcher(",
+    "void Patcher::observeHidController(", "void Patcher::observeMsbcController(", "void Patcher::init("))
 compiler = shutil.which("clang++")
 assert compiler, "clang++ is required"
 # The real masked page matcher (mtk_bt::page_patch) through its C ABI.
@@ -1129,6 +1216,8 @@ with tempfile.TemporaryDirectory(prefix="mtk-msbc-pages-") as directory:
     environment = {**os.environ, "MTK_RPA_FIXTURE": str(fixture)}
     if args.binary:
         environment["MTK_RPA_REAL_BINARY"] = str(args.binary.resolve())
+    if args.hid_binary:
+        environment["MTK_HID_BINARY"] = str(args.hid_binary.resolve())
     subprocess.run([str(binary)], check=True, env=environment)
 
     if platform.machine() == "x86_64":

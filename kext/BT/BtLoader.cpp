@@ -19,6 +19,7 @@
 #include "Log.h"
 #include "Patcher.hpp"
 #include "USBDeviceController.hpp"
+#include "UsbHidScope.hpp"
 #include "mtk_bt.h"
 #include "msbc/UsbMsbcScope.hpp"
 
@@ -235,6 +236,9 @@ bool MtkWirelessBTLoader::bringUp(char *firmware, size_t len)
         BTLog("bring-up failed (%d)\n", ret);
         return false;
     }
+    const auto *descriptor = m_device->getDeviceDescriptor();
+    Patcher::observeHidController(descriptor && hidSupportedController(info.dev_id,
+        USBToHost16(descriptor->idVendor), USBToHost16(descriptor->idProduct)));
     strlcpy(firmware, info.firmware, len);
     BTLog("MediaTek 0x%04x ready, firmware %s\n", info.dev_id, firmware);
     return true;

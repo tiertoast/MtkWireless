@@ -67,6 +67,11 @@ enum RpaPlanState : SInt32 {
 volatile SInt32 rpaPlanState, rpaPlanRejected, bluetoothdForeignPagesRolledBack;
 volatile uint32_t bluetoothdCommonAbi;
 mtk_bt_rpa_plan *rpaPlan;
+mtk_bt_hid_plan *hidPlan;
+uint32_t hidWanted, hidReady, hidControllerScope;
+volatile SInt32 bluetoothdHidPatched[MTK_BT_HID_GROUPS], bluetoothdHidRejected;
+static_assert(sizeof(mtk_bt_hid_plan) == 3648, "HID Rust/C layout");
+
 vnode_t bluetoothdImageVnode; // Referenced for this boot; never reuse a plan for another vnode.
 uint32_t bluetoothdImageVid;
 bool rpaValidationStarted;
@@ -216,6 +221,12 @@ void publishCounters()
                  rpaPatchEnabled && verifyFixRouted && rpaState == RpaPlanReady ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("BluetoothdRpaExecRouted", rpaExecRouted ? kOSBooleanTrue : kOSBooleanFalse);
     number("BluetoothdRpaPlanState", (uint32_t)rpaState);
+    number("BluetoothdHidPlanReady", __atomic_load_n(&hidReady, __ATOMIC_ACQUIRE));
+    number("HidControllerScope", __atomic_load_n(&hidControllerScope, __ATOMIC_ACQUIRE));
+    number("BluetoothdHidPhyPatched", (uint32_t)bluetoothdHidPatched[0]);
+    number("BluetoothdHidDlePatched", (uint32_t)bluetoothdHidPatched[1]);
+    number("BluetoothdHidSdpPatched", (uint32_t)bluetoothdHidPatched[2]);
+    number("BluetoothdHidRejected", (uint32_t)bluetoothdHidRejected);
     number("BluetoothdRpaPlanRejected", (uint32_t)rpaPlanRejected);
     number("BluetoothdCommonAbiVerified", __atomic_load_n(&bluetoothdCommonAbi, __ATOMIC_ACQUIRE));
     number("BluetoothdForeignPagesRolledBack", (uint32_t)bluetoothdForeignPagesRolledBack);
@@ -1547,7 +1558,8 @@ errno_t verifyBluetoothdBlock(vnode_t vp, off_t offset, uint8_t *buf, size_t siz
     if (LIKELY(!buf) || !size || !pageLock || flags != 0 || offset < 0)
         return verify(buf);
     if ((__atomic_load_n(&rpaPlanState, __ATOMIC_ACQUIRE) == RpaPlanReady ||
-         __atomic_load_n(&bluetoothdCommonAbi, __ATOMIC_ACQUIRE) != 0) &&
+         __atomic_load_n(&bluetoothdCommonAbi, __ATOMIC_ACQUIRE) != 0 ||
+         __atomic_load_n(&hidReady, __ATOMIC_ACQUIRE) != 0) &&
         (vp != bluetoothdImageVnode || vnode_vid(vp) != bluetoothdImageVid))
         return verify(buf);
     // csValidatePage publishes the vnode under pageLock before it changes a
@@ -1694,10 +1706,37 @@ uint32_t validateCommonImage(const uint8_t *image, size_t size)
     return mtk_bt_common_validate(image, size, sites);
 }
 
+// The resolver has checked each group's destinations on a single page.
+// Reserve its complete restore ledger, or decline that group before publishing.
+bool reserveHidGroup(const mtk_bt_rpa_edit (&edits)[2])
+{
+    uint32_t needed = 0;
+    for (const auto &edit : edits) {
+        if (!edit.len)
+            continue;
+        for (uint32_t i = 0; i < patchRangeCount; ++i) {
+            const auto &range = patchRanges[i];
+            if (edit.file_offset < range.fileOffset + range.length &&
+                range.fileOffset < edit.file_offset + edit.len)
+                return false;
+        }
+        needed += (edit.len + kPatchRangeMax - 1) / kPatchRangeMax;
+    }
+    if (patchRangeCount > kPatchRanges || needed > kPatchRanges - patchRangeCount)
+        return false;
+    for (const auto &edit : edits)
+        for (uint32_t at = 0; at < edit.len; at += kPatchRangeMax) {
+            const uint32_t n = edit.len - at < kPatchRangeMax ? edit.len - at : kPatchRangeMax;
+            if (memcmp(edit.original + at, edit.replacement + at, n) != 0)
+                recordPatchRange(edit.file_offset + at, edit.original + at, edit.replacement + at, n);
+        }
+    return true;
+}
+
 int macVnodeCheckExec(vfs_context_t context, vnode_t vp, struct image_params *imageParams)
 {
     const int result = FunctionCast(macVnodeCheckExec, orgMacVnodeCheckExec)(context, vp, imageParams);
-    if (result || (!extAdvPatchEnabled && !msbcPatchEnabled) || !rpaExecRouted || !pageLock || !rpaPlan || !isBluetoothd(vp))
+    if (result || (!extAdvPatchEnabled && !msbcPatchEnabled && !hidPlan) || !rpaExecRouted || !pageLock || !rpaPlan || !isBluetoothd(vp))
         return result;
     if (readBluetoothdBuild() == BuildUnread)
         return result;
@@ -1725,7 +1764,7 @@ int macVnodeCheckExec(vfs_context_t context, vnode_t vp, struct image_params *im
     }
     const size_t size = FileIO::readFileSize(vp, context);
     auto *image = size && size <= MTK_BT_RPA_MAX_IMAGE ? static_cast<uint8_t *>(IOMalloc(size)) : nullptr;
-    uint32_t common = 0;
+    uint32_t common = 0, hid = 0;
     const bool wantRpa = rpaPatchEnabled &&
         mtk_bt_tahoe_build_since(reinterpret_cast<const uint8_t *>(bluetoothdBuildName), strlen(bluetoothdBuildName), 332);
     if (image) {
@@ -1742,6 +1781,8 @@ int macVnodeCheckExec(vfs_context_t context, vnode_t vp, struct image_params *im
             }
             IOLockUnlock(pageLock);
             common = validateCommonImage(image, size);
+            if (hidPlan)
+                hid = mtk_bt_hid_resolve(image, size, hidWanted, hidPlan);
             if (wantRpa)
                 state = (common & MTK_BT_COMMON_ADVERTISING) && mtk_bt_rpa_resolve(image, size, rpaPlan) == 0 ? RpaPlanReady : RpaPlanInvalid;
             else
@@ -1756,17 +1797,17 @@ int macVnodeCheckExec(vfs_context_t context, vnode_t vp, struct image_params *im
     // also catches unexpected validation recursively triggered by acquisition.
     if (rpaValidationStarted) {
         state = RpaPlanLate;
-        common = 0;
+        common = hid = 0;
     }
-    if ((common || state == RpaPlanReady) && vnode_vid(vp) != bluetoothdImageVid) {
+    if ((common || hid || state == RpaPlanReady) && vnode_vid(vp) != bluetoothdImageVid) {
         state = RpaPlanNoVnode;
-        common = 0;
+        common = hid = 0;
     }
-    if ((common || state == RpaPlanReady) && !verifyOpState)
+    if ((common || hid || state == RpaPlanReady) && !verifyOpState)
         installVerifyOp(vp);
-    if ((common || state == RpaPlanReady) && !verifyFixRouted) {
+    if ((common || hid || state == RpaPlanReady) && !verifyFixRouted) {
         state = RpaPlanNoVerify;
-        common = 0;
+        common = hid = 0;
     }
     if (common)
         __atomic_store_n(&bluetoothdVnode, vp, __ATOMIC_RELEASE);
@@ -1791,6 +1832,16 @@ int macVnodeCheckExec(vfs_context_t context, vnode_t vp, struct image_params *im
                     recordPatchRange(edit.file_offset + at, edit.original + at, edit.replacement + at, n);
             }
     }
+    // Give existing features priority on the shared ledger. One unsupported
+    // or conflicting HID group does not veto another group.
+    if (hid) {
+        for (uint32_t group = 0; group < MTK_BT_HID_GROUPS; ++group)
+            if ((hid & (1u << group)) && !reserveHidGroup(hidPlan->groups[group]))
+                hid &= ~(1u << group);
+    }
+    if (hid)
+        __atomic_store_n(&bluetoothdVnode, vp, __ATOMIC_RELEASE);
+    __atomic_store_n(&hidReady, hid, __ATOMIC_RELEASE);
     __atomic_store_n(&bluetoothdCommonAbi, common, __ATOMIC_RELEASE);
     __atomic_store_n(&rpaPlanState, state, __ATOMIC_RELEASE);
     IOLockUnlock(pageLock);
@@ -1827,6 +1878,33 @@ int32_t applyRpaPage(vnode_t vp, uint64_t pageOffset, void *data, int *validated
     return edits;
 }
 
+// Caller holds pageLock, after native validation. A whole HID group fits
+// one page, so a mismatch leaves that group untouched.
+bool applyHidPage(vnode_t vp, uint64_t offset, void *data, const int *validated,
+                  const int *tainted, const int *nx)
+{
+    const uint32_t ready = __atomic_load_n(&hidReady, __ATOMIC_ACQUIRE);
+    if (!ready || vp != bluetoothdImageVnode || vnode_vid(vp) != bluetoothdImageVid ||
+        !verifyFixRouted || !validated || !*validated || !tainted || *tainted || !nx || *nx ||
+        __atomic_load_n(&hidControllerScope, __ATOMIC_ACQUIRE) != 1)
+        return false;
+
+    bool changed = false;
+    for (uint32_t group = 0; group < MTK_BT_HID_GROUPS; ++group) {
+        if (!(ready & (1u << group)) || (group < 2 && (!leShimEnabled || !leReadyMaskEnabled)))
+            continue;
+        const int32_t edits = mtk_bt_hid_apply_page(hidPlan, group, offset, static_cast<uint8_t *>(data), PAGE_SIZE);
+        if (edits > 0) {
+            OSIncrementAtomic(&bluetoothdHidPatched[group]);
+            changed = true;
+        } else if (edits < 0) {
+            OSIncrementAtomic(&bluetoothdHidRejected);
+            publishLater();
+        }
+    }
+    return changed;
+}
+
 // Lilu's user patcher is off on Big Sur and later (kern_start.cpp), so
 // onProcLoad never fires there. Patch bluetoothd's pages as the kernel
 // validates them instead, as BlueToolFixup and RestrictEvents do.
@@ -1840,7 +1918,8 @@ void csValidatePage(vnode_t vp, memory_object_t pager, memory_object_offset_t pa
     // Another executable image stays native; never reuse its predecessor's
     // offsets or overwrite its original bytes with a stale restore range.
     if ((__atomic_load_n(&rpaPlanState, __ATOMIC_ACQUIRE) == RpaPlanReady ||
-         __atomic_load_n(&bluetoothdCommonAbi, __ATOMIC_ACQUIRE) != 0) &&
+         __atomic_load_n(&bluetoothdCommonAbi, __ATOMIC_ACQUIRE) != 0 ||
+         __atomic_load_n(&hidReady, __ATOMIC_ACQUIRE) != 0) &&
         (vp != bluetoothdImageVnode || vnode_vid(vp) != bluetoothdImageVid)) {
         // org also contains downstream patchers (e.g. BlueToolFixup). Calling
         // it alone would leave B dirty without B's restoration ledger. Undo
@@ -1907,6 +1986,8 @@ void csValidatePage(vnode_t vp, memory_object_t pager, memory_object_offset_t pa
         OSIncrementAtomic(&bluetoothdPagesUnpatched);
     if (memcmp(pageSnapshot, data, PAGE_SIZE) != 0)
         recordPageDiff(pageOffset, pageSnapshot, static_cast<const uint8_t *>(data));
+    if (rpaEdits >= 0)
+        patched = applyHidPage(vp, pageOffset, const_cast<void *>(data), validated, tainted, nx) || patched;
     IOLockUnlock(pageLock);
     if (patched)
         publishLater();
@@ -2087,7 +2168,7 @@ void processPatcher(void *, KernelPatcher &patcher)
     if (!extAdvPatchRouted)
         patcher.clearError();
     SYSLOG(DRV_NAME, "bluetoothd page patches %s", extAdvPatchRouted ? "routed" : "failed to route");
-    if ((extAdvPatchEnabled || msbcPatchEnabled) && rpaPlan && pageLock) {
+    if ((extAdvPatchEnabled || msbcPatchEnabled || hidPlan) && rpaPlan && pageLock) {
         KernelPatcher::RouteRequest execRoute {"_mac_vnode_check_exec", macVnodeCheckExec, orgMacVnodeCheckExec};
         rpaExecRouted = patcher.routeMultipleLong(KernelPatcher::KernelID, &execRoute, 1);
         if (!rpaExecRouted)
@@ -2102,6 +2183,12 @@ void processPatcher(void *, KernelPatcher &patcher)
 void Patcher::observeMsbcController(bool supported)
 {
     msbcControllerScope.observe(supported);
+    publishLater();
+}
+
+void Patcher::observeHidController(bool supported)
+{
+    __atomic_fetch_or(&hidControllerScope, supported ? 1u : 2u, __ATOMIC_RELEASE);
     publishLater();
 }
 
@@ -2121,6 +2208,14 @@ void Patcher::init(uint32_t rustSelfTestFailed)
         leLock = IOLockAlloc();
         leReadyMaskEnabled = getKernelVersion() == KernelVersion::Tahoe &&
                              !checkKernelArgument("-mtkbtnolereadymask");
+        if (getKernelVersion() == KernelVersion::Tahoe && !rustFailed) {
+            if (leReadyMaskEnabled && !checkKernelArgument("-mtkbtnophykick"))
+                hidWanted |= 1;
+            if (leReadyMaskEnabled && !checkKernelArgument("-mtkbtnodlekick"))
+                hidWanted |= 2;
+            if (!checkKernelArgument("-mtkbtnosdplimit"))
+                hidWanted |= 4;
+        }
         extAdvPatchEnabled = !checkKernelArgument("-mtkbtnoextadv");
         // RPA is resolved as one complete relocatable plan before exec. Its
         // minimum build and native ABI guards are checked there, not here
@@ -2134,10 +2229,15 @@ void Patcher::init(uint32_t rustSelfTestFailed)
         if (verifyFixEnabled) {
             pageLock = IOLockAlloc();
             pageSnapshot = static_cast<uint8_t *>(IOMalloc(PAGE_SIZE));
-            if ((extAdvPatchEnabled || msbcPatchEnabled) && pageLock && pageSnapshot) {
+            if ((extAdvPatchEnabled || msbcPatchEnabled || hidWanted) && pageLock && pageSnapshot) {
                 rpaPlan = static_cast<mtk_bt_rpa_plan *>(IOMalloc(sizeof(*rpaPlan)));
                 if (rpaPlan)
                     memset(rpaPlan, 0, sizeof(*rpaPlan));
+            }
+            if (hidWanted && rpaPlan) {
+                hidPlan = static_cast<mtk_bt_hid_plan *>(IOMalloc(sizeof(*hidPlan)));
+                if (hidPlan)
+                    memset(hidPlan, 0, sizeof(*hidPlan));
             }
             verifyCopyLock = IOLockAlloc();
             verifyCopy = verifyCopyLock ? static_cast<uint8_t *>(IOMalloc(kVerifyCopySize)) : nullptr;

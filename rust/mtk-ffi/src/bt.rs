@@ -619,3 +619,40 @@ pub unsafe extern "C" fn mtk_bt_rpa_apply_page(
         Err(_) => -1,
     }
 }
+
+/// Resolve independent HID groups on the owned pre-exec image.
+/// # Safety
+/// The image is readable and does not alias the initialized output plan.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_bt_hid_resolve(
+    image: *const u8,
+    len: usize,
+    wanted: u32,
+    out: *mut mtk_bt::rpa::hid::Plan,
+) -> u32 {
+    if image.is_null() || out.is_null() || len > mtk_bt::rpa::MAX_IMAGE {
+        return 0;
+    }
+    mtk_bt::rpa::hid::resolve(unsafe { bytes(image, len) }, wanted, unsafe { &mut *out })
+        .unwrap_or(0)
+}
+
+/// Apply one resolved, page-local HID group, checking both edits first.
+/// # Safety
+/// Plan is readable and does not alias the writable page.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_bt_hid_apply_page(
+    plan: *const mtk_bt::rpa::hid::Plan,
+    group: u32,
+    offset: u64,
+    page: *mut u8,
+    len: usize,
+) -> i32 {
+    if plan.is_null() || page.is_null() || len != 4096 {
+        return -1;
+    }
+    mtk_bt::rpa::hid::apply_page(unsafe { &*plan }, group as usize, offset, unsafe {
+        bytes_mut(page, len)
+    })
+    .map_or(-1, |edits| edits as i32)
+}

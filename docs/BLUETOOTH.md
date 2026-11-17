@@ -42,6 +42,9 @@ sequence and every HCI rewrite. C++ keeps USB access, zlib and the Lilu routes.
 | `-mtkbtoff` | Disable the Lilu routes (the loader still runs) |
 | `-mtkbtdbg` | Lilu debug logging for the plugin |
 | `-mtkbtnolefix` | Disable the LE feature-mask shim only |
+| `-mtkbtnophykick` | Disable the HID LE PHY request |
+| `-mtkbtnodlekick` | Disable the HID LE Data Length request |
+| `-mtkbtnosdplimit` | Keep the native SDP client receive limits |
 | `-mtkbtrandaddr` | Send a fixed LE random address before scanning |
 | `-mtkbtnomsbc` | Disable the mSBC (wideband microphone) bridge; calls fall back to CVSD |
 | `-mtkbtnoopenwatchdog` | No re-enumeration when bluetoothd has not opened the HCI interface 20 s after a post-boot bring-up |
@@ -169,6 +172,56 @@ RPA/config enablement), `BluetoothdForeignPagesRolledBack`,
 A ready plan is static/runtime-integration readiness, not proof of on-air BLE.
 The new hook remains **hardware-unverified**; test discovery, real connection
 and hotspot activation on the target machine.
+
+## HID compatibility (Tahoe x86_64)
+
+The HID edits are eligible after successful bring-up of an MT7922 that
+reports chip ID `0x7922` and matches the USB module table in
+`kext/BT/UsbHidScope.hpp`. The table includes `0489:e0e2` and
+`13d3:3610`. The page hook skips the edits if the loader has yet to confirm
+a supported controller or has also observed an unsupported controller.
+Eligibility is separate from hardware validation.
+
+| Group | Behavior | Opt-out |
+|---|---|---|
+| PHY | Request native `LE Set PHY` without a PHY preference on the guarded `LE_READY_WAIT_FOR_PHY` path | `-mtkbtnophykick` |
+| DLE | Request native `LE Set Data Length` once on the guarded `LE_READY_WAIT_FOR_LENGTH` path for a central link with DLE and without mutual 2M, subject to the local limits | `-mtkbtnodlekick` |
+| SDP | Set receive MTU 576 and attribute limit 544 on the ordinary SDP client branch. The 1024-byte branch and response checks remain in use. | `-mtkbtnosdplimit` |
+
+PHY and DLE require the LE shim and readiness mask, and continue to wait
+for the actual controller event. The guards select protocol paths that
+other peripherals may also use. The SDP edit affects ordinary client
+queries on the eligible controller.
+
+`mtk_bt::rpa::hid` resolves each group from unique native signatures on the
+owned pre-exec image. It decodes native targets and checks the expected ABI.
+The hook reserves all restoration ranges for a group before enabling it,
+and checks all destinations on its page before writing. Unsupported
+signatures leave the corresponding group native. HID eligibility and
+resolution are independent of RPA, advertising and HFP.
+
+`BluetoothdHidPlanReady` reports resolved and reserved groups (PHY 1, DLE 2,
+SDP 4). `HidControllerScope` is 1 for supported only, 2 for unsupported only,
+3 for mixed and 0 before a supported or unsupported bring-up is observed.
+`BluetoothdHidPhyPatched`, `BluetoothdHidDlePatched` and
+`BluetoothdHidSdpPatched` count page applications. `BluetoothdHidRejected`
+counts groups refused at application time. Check pairing, input and
+reconnection on hardware after confirming the expected application.
+
+Offline HID validation covers 25G332. The upstream 25G342 offline result
+covers RPA and the common advertising/HFP sites. HID checks on 25G342
+and 25G241 require a clean x86_64 copy from each build. Capture the binary
+before loading a page-patching kext so its reads return the original bytes.
+
+```sh
+(cd rust && cargo run -q -p mtk-bt --example hid-plan -- /path/to/bluetoothd)
+python3 scripts/test-bt-hid-plan.py --binary /path/to/25G332/bluetoothd
+python3 scripts/test-bt-msbc-page-patches.py --hid-binary /path/to/25G332/bluetoothd
+```
+
+The first command inspects a supplied image and prints the resolved bitmask.
+The second compares the 25G332 plan to its reference and tests the affected
+paths with stubs. The third exercises the real page hook under host mocks.
 
 ## Page patches and the sealed volume
 

@@ -138,6 +138,12 @@ enum { MTK_BT_COMMON_ADVERTISING = 1, MTK_BT_COMMON_MSBC = 2 };
 uint32_t mtk_bt_common_validate(const uint8_t *image, size_t len, const mtk_bt_page_site sites[5]);
 int32_t mtk_bt_rpa_resolve(const uint8_t *image, size_t len, mtk_bt_rpa_plan *out);
 int32_t mtk_bt_rpa_apply_page(const mtk_bt_rpa_plan *plan, uint64_t offset, uint8_t *page, size_t len);
+enum { MTK_BT_HID_GROUPS = 3 };
+typedef struct mtk_bt_hid_plan {
+    mtk_bt_rpa_edit groups[MTK_BT_HID_GROUPS][2];
+} mtk_bt_hid_plan;
+uint32_t mtk_bt_hid_resolve(const uint8_t *image, size_t len, uint32_t wanted, mtk_bt_hid_plan *out);
+int32_t mtk_bt_hid_apply_page(const mtk_bt_hid_plan *plan, uint32_t group, uint64_t offset, uint8_t *page, size_t len);
 
 #ifdef __cplusplus
 }

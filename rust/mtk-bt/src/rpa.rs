@@ -8,6 +8,8 @@ use mtk_common::{Error, Reader, Result, Writer};
 
 use crate::page_patch::{Match, Site};
 
+pub mod hid;
+
 pub const MAX_IMAGE: usize = 64 * 1024 * 1024;
 pub const MAX_EDITS: usize = 7;
 pub const MAX_EDIT_BYTES: usize = 296;
@@ -718,12 +720,19 @@ pub fn resolve(full: &[u8], out: &mut Plan) -> Result<()> {
 /// per edit on this page. Never silently leave one member of an active group
 /// native when its expected bytes have changed.
 pub fn apply_page(plan: &Plan, offset: u64, page: &mut [u8]) -> Result<u32> {
-    if plan.count != MAX_EDITS as u32 || page.len() != PAGE as usize || offset % PAGE != 0 {
+    if plan.count != MAX_EDITS as u32 {
         return Err(Error::Invalid("RPA page plan"));
+    }
+    apply_edits(&plan.edits, offset, page)
+}
+
+fn apply_edits(edits: &[Edit], offset: u64, page: &mut [u8]) -> Result<u32> {
+    if page.len() != PAGE as usize || offset % PAGE != 0 {
+        return Err(Error::Invalid("Bluetooth page bounds"));
     }
     let end = add(offset, PAGE)?;
     let mut mask = 0;
-    for (i, e) in plan.edits.iter().enumerate() {
+    for (i, e) in edits.iter().enumerate() {
         if e.file_offset < offset || e.file_offset >= end {
             continue;
         }
@@ -738,7 +747,7 @@ pub fn apply_page(plan: &Plan, offset: u64, page: &mut [u8]) -> Result<u32> {
         }
         mask |= 1 << i;
     }
-    for (i, e) in plan.edits.iter().enumerate() {
+    for (i, e) in edits.iter().enumerate() {
         if mask & (1 << i) == 0 {
             continue;
         }

@@ -467,6 +467,20 @@ scripts/test-wifi-roam.py   # WCL roaming wire formats
   validation, never silently executes half a group. Tests:
   `scripts/test-bt-rpa-resolver.py --binary` and
   `scripts/test-bt-msbc-page-patches.py`; hardware verification pending.
+- Tahoe x86_64 HID compatibility resolves three independent groups
+  (`mtk_bt::rpa::hid`) on the same pre-exec image. PHY and DLE request native
+  procedures only on the guarded readiness paths and await real events.
+  SDP raises the ordinary client limits to MTU 576 and 544 attribute bytes.
+  The loader checks the detected MT7922 chip and the USB module table in
+  `UsbHidScope.hpp` (`0489:e0e2`, `13d3:3610`) after successful bring-up.
+  An unsupported controller observed by the loader vetoes HID page writes.
+  Resolve, reserve and validate the entire page-local group before writing.
+  RPA, common advertising and HFP keep their own activation checks.
+  `BluetoothdHidPlanReady` holds PHY/DLE/SDP bits (1/2/4). The opt-outs are
+  `-mtkbtnophykick`, `-mtkbtnodlekick` and `-mtkbtnosdplimit`.
+  Test HID on a clean 25G332 image with `scripts/test-bt-hid-plan.py` and the
+  page hook with `scripts/test-bt-msbc-page-patches.py --hid-binary`.
+  HID layout checks on 25G241/25G342 and hardware checks are pending.
 - HFP wideband (Tahoe, on unless `-mtkbtnomsbc`; USB `13d3:3610` and
   `0489:e0cd` only, `UsbMsbcScope.hpp`; `kext/BT/msbc`):
   bluetoothd keeps a 33-byte PCM SCO view; `UsbMsbcBridge` maps interface 1
