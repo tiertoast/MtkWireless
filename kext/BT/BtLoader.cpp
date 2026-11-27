@@ -203,6 +203,8 @@ bool MtkWirelessBTLoader::start(IOService *provider)
 
     if (!checkKernelArgument("-mtkbtportwake"))
         disablePortConnectWake();
+    else
+        reportPortWake(false, "opt-out");
 
     char firmware[64] {};
     bool ok = bringUp(firmware, sizeof(firmware));
@@ -263,13 +265,33 @@ void MtkWirelessBTLoader::disablePortConnectWake()
     OSNumber *policy = OSNumber::withNumber(1ULL, 32);
     if (!port || !policy) {
         OSSafeReleaseNULL(policy);
+        reportPortWake(false, port ? "policy-allocation-failed" : "no-port");
         return;
     }
-    port->setProperty(kPortWakeSourcesPolicy, policy);
+    const bool policySet = port->setProperty(kPortWakeSourcesPolicy, policy);
     policy->release();
     // The bits powerOn already set stay until the next power-on: clear them
     // now, so the first sleep after boot is covered too.
-    clearPortWakeBits(port);
+    clearPortWakeBits(port, policySet);
+}
+
+void MtkWirelessBTLoader::reportPortWake(bool policySet, const char *outcome, uint32_t portNumber,
+                                        bool readPortsc, bool passed, uint32_t before, uint32_t after)
+{
+    const char *check = readPortsc ? (passed ? "passed" : "failed") : "not-read";
+    setProperty("MTKBTPortWakePolicy", static_cast<uint64_t>(policySet), 32);
+    setProperty("MTKBTPortWakePort", portNumber, 32);
+    setProperty("MTKBTPortWakeCheck", check);
+    setProperty("MTKBTPortWakeOutcome", outcome);
+    if (readPortsc) {
+        setProperty("MTKBTPortscBefore", before, 32);
+        setProperty("MTKBTPortscAfter", after, 32);
+        BTLog("port wake: port %u PORTSC 0x%08x -> 0x%08x, check=%s outcome=%s policy=%u\n",
+              portNumber, before, after, check, outcome, static_cast<unsigned>(policySet));
+    } else {
+        BTLog("port wake: port %u PORTSC unavailable, check=%s outcome=%s policy=%u\n",
+              portNumber, check, outcome, static_cast<unsigned>(policySet));
+    }
 }
 
 // Root port only (the port's provider is the xHCI controller, whose provider
@@ -278,7 +300,7 @@ void MtkWirelessBTLoader::disablePortConnectWake()
 // written as 0, PLS ignored without LWS. Checks the PORTSC first (connected,
 // powered, high speed like our device), so a wrong port number is never
 // written.
-void MtkWirelessBTLoader::clearPortWakeBits(IOService *port)
+void MtkWirelessBTLoader::clearPortWakeBits(IOService *port, bool policySet)
 {
     constexpr uint32_t kPortCCS = 1u << 0, kPortOCA = 1u << 3, kPortPLS = 0xfu << 5, kPortPP = 1u << 9,
                        kPortSpeed = 0xfu << 10, kPortPIC = 3u << 14, kPortCAS = 1u << 24, kPortWCE = 1u << 25,
@@ -292,14 +314,14 @@ void MtkWirelessBTLoader::clearPortWakeBits(IOService *port)
     IOService *pci = controller ? controller->getProvider() : nullptr;
     OSData *number = OSDynamicCast(OSData, port->getProperty("usb-port-number"));
     if (!pci || !pci->metaCast("IOPCIDevice") || !number || number->getLength() != sizeof(uint32_t)) {
-        BTLog("port wake: not a root port, cleared from next power-on\n");
+        reportPortWake(policySet, "not-root-port");
         return;
     }
     uint32_t portNum = 0;
     memcpy(&portNum, number->getBytesNoCopy(), sizeof(portNum));
     IOMemoryMap *map = pci->mapDeviceMemoryWithIndex(0);
     if (!map) {
-        BTLog("port wake: BAR0 not mapped, cleared from next power-on\n");
+        reportPortWake(policySet, "bar0-unavailable", portNum);
         return;
     }
     const auto base = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
@@ -307,23 +329,26 @@ void MtkWirelessBTLoader::clearPortWakeBits(IOService *port)
     const uint32_t maxPorts = *reinterpret_cast<volatile uint32_t *>(base + 0x04) >> 24; // HCSPARAMS1
     const uint64_t portscOff = capLength + 0x400 + 0x10ULL * (portNum - 1);
     if (portNum == 0 || portNum > maxPorts || portscOff + 4 > map->getLength()) {
-        BTLog("port wake: port %u outside %u ports, cleared from next power-on\n", portNum, maxPorts);
         map->release();
+        reportPortWake(policySet, "port-out-of-range", portNum);
         return;
     }
     auto portsc = reinterpret_cast<volatile uint32_t *>(base + portscOff);
     const uint32_t before = *portsc;
-    if (before == 0xffffffff || (before & (kPortCCS | kPortPP)) != (kPortCCS | kPortPP) ||
-        (before & kPortSpeed) != kSpeedHigh) {
-        BTLog("port wake: PORTSC %u = 0x%08x unexpected, cleared from next power-on\n", portNum, before);
-    } else if (before & kPortWake) {
+    const bool passed = before != 0xffffffff && (before & (kPortCCS | kPortPP)) == (kPortCCS | kPortPP) &&
+                        (before & kPortSpeed) == kSpeedHigh;
+    const bool shouldClear = passed && (before & kPortWake);
+    uint32_t after = before;
+    if (shouldClear) {
         *portsc = (before & kPortRO) | (before & kPortRWS & ~kPortWake);
-        BTLog("port wake: PORTSC %u 0x%08x -> 0x%08x, no wake on connect/disconnect\n", portNum, before,
-              static_cast<uint32_t>(*portsc));
-    } else {
-        BTLog("port wake: PORTSC %u = 0x%08x, already off\n", portNum, before);
+        after = *portsc;
     }
     map->release();
+    const char *outcome = !passed ? "port-check-failed" :
+                          !shouldClear ? "already-off" :
+                          (after == 0xffffffff ? "readback-unavailable" :
+                           (after & kPortWake ? "wake-bits-still-set" : "cleared"));
+    reportPortWake(policySet, outcome, portNum, true, passed, before, after);
 }
 
 void MtkWirelessBTLoader::publish(bool loaded, const char *firmware)

@@ -33,7 +33,9 @@ private:
     void publish(bool loaded, const char *firmware);
     void releaseUsbSession();
     void disablePortConnectWake();
-    static void clearPortWakeBits(IOService *port);
+    void clearPortWakeBits(IOService *port, bool policySet);
+    void reportPortWake(bool policySet, const char *outcome, uint32_t portNumber = 0,
+                        bool readPortsc = false, bool passed = false, uint32_t before = 0, uint32_t after = 0);
     void powerOffController(IOOptionBits specifier);
     void armOpenWatchdog();
     static void openWatchdogFired(thread_call_param_t self, thread_call_param_t);

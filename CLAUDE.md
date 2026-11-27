@@ -480,7 +480,9 @@ scripts/test-wifi-roam.py   # WCL roaming wire formats
   `-mtkbtnophykick`, `-mtkbtnodlekick` and `-mtkbtnosdplimit`.
   Test HID on a clean 25G332 image with `scripts/test-bt-hid-plan.py` and the
   page hook with `scripts/test-bt-msbc-page-patches.py --hid-binary`.
-  HID layout checks on 25G241/25G342 and hardware checks are pending.
+  The host page hook also passes for all three HID groups on signed target
+  pages from 25G342. HID layout on 25G241 and hardware checks of this port
+  are pending.
 - HFP wideband (Tahoe, on unless `-mtkbtnomsbc`; USB `13d3:3610` and
   `0489:e0cd` only, `UsbMsbcScope.hpp`; `kext/BT/msbc`):
   bluetoothd keeps a 33-byte PCM SCO view; `UsbMsbcBridge` maps interface 1

@@ -15,7 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / "kext/BT/Patcher.cpp").read_text()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--binary", type=Path, help="optional Tahoe x86_64 bluetoothd to check, without modifying it")
-parser.add_argument("--hid-binary", type=Path, help="optional pristine 25G332 x86_64 bluetoothd for HID hook integration")
+parser.add_argument("--hid-binary", type=Path, help="optional x86_64 bluetoothd with original HID bytes for hook integration")
+parser.add_argument("--hid-build", default="25G332", choices=("25G241", "25G332", "25G342"),
+                    help="macOS build for the supplied HID hook input")
 sanitizers = parser.add_mutually_exclusive_group()
 sanitizers.add_argument("--no-sanitize", action="store_true", help="run without ASan/UBSan when unavailable on the host")
 sanitizers.add_argument("--thread-sanitize", action="store_true", help="check concurrent patch/verification with ThreadSanitizer")
@@ -960,14 +962,14 @@ void verifyRaceTests() {
     assert(result == 0 && !verifyRestored && !verifyRestoreFailed);
     puts("PASS: concurrent patch/verify waits for recorded originals, including first vnode, fat offsets and untouched blocks");
 }
-void hidTests(const char *fixture) {
+void hidTests(const char *fixture, const char *build) {
     const char *btd = "/usr/sbin/bluetoothd";
     std::ifstream input(fixture, std::ios::binary);
     assert(input);
     const std::vector<uint8_t> image((std::istreambuf_iterator<char>(input)), {});
     const auto savedFixture = rpaFixture;
     rpaFixture = image;
-    osBuild = "25G332";
+    osBuild = build;
 
     static_assert(hidSupportedController(0x7922, 0x0489, 0xe0e2));
     static_assert(hidSupportedController(0x7922, 0x13d3, 0x3610));
@@ -1006,6 +1008,12 @@ void hidTests(const char *fixture) {
     pristine = image.data();
     const size_t block = page & ~size_t(16383);
     assert(verifyCall(btd, block, cache.data() + block, 16384) == 0 && verifyRestored == 1);
+    assert(patchRangeCount == 7);
+    const auto &sdp = hidPlan->groups[2][0];
+    const size_t sdpPage = sdp.file_offset & ~(PAGE_SIZE - 1);
+    csValidatePage(btd, nullptr, sdpPage, cache.data() + sdpPage, &valid, &tainted, &nx);
+    assert(bluetoothdHidPatched[2] == 1);
+    assert(!memcmp(cache.data() + sdp.file_offset, sdp.replacement, sdp.len));
     assert(patchRangeCount == 7);
     const uint32_t vid = vnodeVersion++;
     cache = image;
@@ -1125,7 +1133,8 @@ int main() {
     verifyOpTests();
     rpaTests();
     verifyRaceTests();
-    if (const char *path = std::getenv("MTK_HID_BINARY")) hidTests(path);
+    if (const char *path = std::getenv("MTK_HID_BINARY"))
+        hidTests(path, std::getenv("MTK_HID_BUILD"));
     if (const char *path = std::getenv("MTK_RPA_REAL_BINARY")) {
         std::ifstream input(path,std::ios::binary); assert(input);
         rpaFixture.assign(std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>());
@@ -1218,6 +1227,7 @@ with tempfile.TemporaryDirectory(prefix="mtk-msbc-pages-") as directory:
         environment["MTK_RPA_REAL_BINARY"] = str(args.binary.resolve())
     if args.hid_binary:
         environment["MTK_HID_BINARY"] = str(args.hid_binary.resolve())
+        environment["MTK_HID_BUILD"] = args.hid_build
     subprocess.run([str(binary)], check=True, env=environment)
 
     if platform.machine() == "x86_64":

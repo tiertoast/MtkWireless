@@ -208,10 +208,11 @@ SDP 4). `HidControllerScope` is 1 for supported only, 2 for unsupported only,
 counts groups refused at application time. Check pairing, input and
 reconnection on hardware after confirming the expected application.
 
-Offline HID validation covers 25G332. The upstream 25G342 offline result
-covers RPA and the common advertising/HFP sites. HID checks on 25G342
-and 25G241 require a clean x86_64 copy from each build. Capture the binary
-before loading a page-patching kext so its reads return the original bytes.
+Offline HID validation covers the 25G332 reference vectors and all three
+groups on authentic HID destination pages from the installed 25G342 image.
+The upstream 25G342 RPA and advertising/HFP checks cover separate sites.
+The 25G241 HID check still needs its own x86_64 binary. Capture each image
+before a page-patching kext loads so reads return the original bytes.
 
 ```sh
 (cd rust && cargo run -q -p mtk-bt --example hid-plan -- /path/to/bluetoothd)
@@ -222,6 +223,17 @@ python3 scripts/test-bt-msbc-page-patches.py --hid-binary /path/to/25G332/blueto
 The first command inspects a supplied image and prints the resolved bitmask.
 The second compares the 25G332 plan to its reference and tests the affected
 paths with stubs. The third exercises the real page hook under host mocks.
+
+## Port wake diagnostics
+
+The loader reports `MTKBTPortWakePolicy` (1 when publishing the port policy
+succeeded), `MTKBTPortWakePort` (0 when no port number was obtained),
+`MTKBTPortWakeCheck` and `MTKBTPortWakeOutcome`.
+`MTKBTPortscBefore` and `MTKBTPortscAfter` are available when PORTSC was read.
+With no write, both fields hold the original read. The `MtkBtLog` ring records
+the same check and outcome. These fields describe one loader invocation,
+and their availability follows the life of that loader. The opt-out
+`-mtkbtportwake` skips the upstream policy and direct PORTSC write.
 
 ## Page patches and the sealed volume
 
