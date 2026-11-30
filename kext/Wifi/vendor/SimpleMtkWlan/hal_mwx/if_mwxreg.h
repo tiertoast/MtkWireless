@@ -88,6 +88,8 @@
 
 #define	MT_TX_AGG_CNT(_band, n)		MT_BAND_ADDR(_band, 0xd7dc + ((n) << 2))
 #define	MT_TX_AGG_CNT2(_band, n)	MT_BAND_ADDR(_band, 0xd7ec + ((n) << 2))
+/* MtkWireless: A-MPDU length range bounds for the AGG_CNT bins (mt76 MT_MIB_ARNG). */
+#define	MT_MIB_ARNG(_band, n)		MT_BAND_ADDR(_band, 0xd0b0 + ((n) << 2))
 
 #define	MT_WTBLON_TOP_BASE		0x820d4000
 #define	MT_WTBLON_TOP_WDUCR		0x820d4200

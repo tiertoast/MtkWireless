@@ -649,6 +649,19 @@ struct mwx_softc {
     // failure rate above 25% turns A-MSDU off for the AWDL session.
     bool sc_awdl_amsdu_off;
     uint64_t sc_awdl_amsdu_acked, sc_awdl_amsdu_failed, sc_awdl_amsdu_offs;
+    // MtkWireless (diagnostics, 2026-11-30): band-0 MIB, accumulated from the
+    // read-to-clear registers once per diagnostics publish (host owns the
+    // chip outside attach/system sleep). TX A-MPDU length histogram (mt76
+    // aggr_stats order: AGG_CNT bins 0-7, AGG_CNT2 bins 8-15), its range
+    // bounds, and channel busy / own TX / RX airtime in microseconds.
+    uint64_t sc_mib_tx_agg[16];
+    uint32_t sc_mib_agg_ranges[8];   // MT_BAND_ADDR(0) then MT_BAND_ADDR(1)
+    uint64_t sc_mib_busy_us, sc_mib_tx_us, sc_mib_rx_us, sc_mib_reads;
+    // AWDL data RX PHY (P-RXV word 0): mode CCK/OFDM/HT/VHT/other, bandwidth
+    // 20/40/80/160, NSS 1/2, MCS 0-15 (HT index or VHT MCS).
+    uint64_t sc_awdl_rx_phy[27];
+    uint32_t sc_awdl_rx_last_rate;
+
     uint64_t sc_awdl_amsdu_session_acked, sc_awdl_amsdu_session_failed;
     uint32_t sc_awdl_filter;
     IOLock *sc_awdl_lock;
@@ -2573,6 +2586,16 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
         if ((mtod(m,uint8_t *)[0]&IEEE80211_FC0_TYPE_MASK)==IEEE80211_FC0_TYPE_DATA &&
             ((rate>>24)&0xf)==MT_PHY_TYPE_VHT && ((rate>>12)&0x7)==CMD_CBW_80MHZ)
             ++sc->sc_awdl_rx_vht80;
+        if ((mtod(m,uint8_t *)[0]&IEEE80211_FC0_TYPE_MASK)==IEEE80211_FC0_TYPE_DATA && rate) {
+            /* MtkWireless (diagnostics): iPhone->Mac PHY per AWDL data frame. */
+            const unsigned mode=(rate>>24)&0xf, bw=(rate>>12)&0x7, nss=(rate>>7)&0x7;
+            ++sc->sc_awdl_rx_phy[mode==MT_PHY_TYPE_CCK ? 0 : mode==MT_PHY_TYPE_OFDM ? 1 :
+                (mode==MT_PHY_TYPE_HT || mode==MT_PHY_TYPE_HT_GF) ? 2 : mode==MT_PHY_TYPE_VHT ? 3 : 4];
+            ++sc->sc_awdl_rx_phy[5+(bw<4 ? bw : 3)];
+            ++sc->sc_awdl_rx_phy[9+(nss ? 1 : 0)];
+            ++sc->sc_awdl_rx_phy[11+(rate&0xf)];
+            sc->sc_awdl_rx_last_rate=rate;
+        }
         if (rxi.rxi_chan > 14 && sc->sc_awdl_roc.granted &&
             rxi.rxi_chan == sc->sc_awdl_roc.channel) {
             if (sc->sc_awdl_roc_center80) ++sc->sc_awdl_rx_wide;
@@ -12316,6 +12339,33 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLROCPMSubmittedAtUS",timing.pmAtUS,64);
     mwxController()->setProperty("MTKAWDLROCPMBlocked",com->sc_awdl_roc_pm_blocked,64);
     mwxController()->setProperty("MTKAWDLBSSBaseChannel",static_cast<uint64_t>(com->sc_awdl_channel),32);
+    if(!com->sc_sys_suspended && !com->sc_resetting && !com->sc_detaching) {
+        // MtkWireless (diagnostics): accumulate band-0 MIB read-to-clear counters.
+        // MT_BAND_ADDR(0) is physical BN1 (0x820fd000) and MT_BAND_ADDR(1) is
+        // BN0 (0x820ed000, mt76's band 0); read both, the idle band adds 0.
+        for(unsigned band=0;band<2;++band) {
+            for(unsigned i=0;i<4;++i) {
+                const uint32_t a=mwx_read(com,MT_TX_AGG_CNT(band,i)), b=mwx_read(com,MT_TX_AGG_CNT2(band,i));
+                if(a!=0xffffffff) { com->sc_mib_tx_agg[2*i]+=a&0xffff; com->sc_mib_tx_agg[2*i+1]+=a>>16; }
+                if(b!=0xffffffff) { com->sc_mib_tx_agg[8+2*i]+=b&0xffff; com->sc_mib_tx_agg[8+2*i+1]+=b>>16; }
+                com->sc_mib_agg_ranges[4*band+i]=mwx_read(com,MT_MIB_ARNG(band,i));
+            }
+            const uint32_t busy=mwx_read(com,MT_MIB_SDR9(band)), tx=mwx_read(com,MT_MIB_SDR36(band)),
+                rx=mwx_read(com,MT_MIB_SDR37(band));
+            if(busy!=0xffffffff) com->sc_mib_busy_us+=busy&MT_MIB_SDR9_BUSY_MASK;
+            if(tx!=0xffffffff) com->sc_mib_tx_us+=tx&MT_MIB_SDR36_TXTIME_MASK;
+            if(rx!=0xffffffff) com->sc_mib_rx_us+=rx&MT_MIB_SDR37_RXTIME_MASK;
+        }
+        ++com->sc_mib_reads;
+    }
+    mwxController()->setProperty("MTKTXAggHist",com->sc_mib_tx_agg,sizeof(com->sc_mib_tx_agg));
+    mwxController()->setProperty("MTKTXAggRanges",com->sc_mib_agg_ranges,sizeof(com->sc_mib_agg_ranges));
+    mwxController()->setProperty("MTKMIBBusyUS",com->sc_mib_busy_us,64);
+    mwxController()->setProperty("MTKMIBTxUS",com->sc_mib_tx_us,64);
+    mwxController()->setProperty("MTKMIBRxUS",com->sc_mib_rx_us,64);
+    mwxController()->setProperty("MTKMIBReads",com->sc_mib_reads,64);
+    mwxController()->setProperty("MTKAWDLRxPhyHist",com->sc_awdl_rx_phy,sizeof(com->sc_awdl_rx_phy));
+    mwxController()->setProperty("MTKAWDLRxLastRate",static_cast<uint64_t>(com->sc_awdl_rx_last_rate),32);
     {
         // MtkWireless (SCC): single-channel AWDL on the AP channel.
         IOLockLock(com->sc_awdl_lock);
