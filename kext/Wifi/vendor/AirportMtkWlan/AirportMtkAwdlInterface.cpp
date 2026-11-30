@@ -429,6 +429,14 @@ unsigned AirportMtkAwdlInterface::submitNative(OSObject *target,IOSkywalkTxSubmi
         // updates its outstanding count only after invoking this callback.
         self->completions[self->completionCount++]=packet;
     }
+    if(count) self->lastNativeSubmitAt=awdlNow();
+    // MtkWireless: packets left in Skywalk are offered again only after
+    // requestDequeue (resumeSkywalk); without it a TCP sender whose whole
+    // window sits there stays silent until something else rings the queue.
+    if(consumed<count && self->enabled && self->dataPathEnabled && !self->stopping &&
+       !self->skywalkStalled) {
+        self->skywalkStalled=true; ++self->skywalkStalls;
+    }
     if((consumed || (self->queueCount>=kDataQueueSize && self->enabled && self->dataPathEnabled && !self->stopping)) && self->timer)
         awdlScheduleService(self->timer);
     return consumed;
@@ -447,6 +455,7 @@ void AirportMtkAwdlInterface::drainCompletions()
         if(count>64) count=64;
         IOReturn status=txComplete->enqueuePackets(batch+offset,count,0);
         if(status!=kIOReturnSuccess) {
+            nativeTxCompleteFailed+=count;
             for(unsigned i=0;i<count;++i) txPool->deallocatePacket(batch[offset+i]);
         }
         offset+=count;
@@ -454,6 +463,45 @@ void AirportMtkAwdlInterface::drainCompletions()
     setProperty("MTKAWDLNativeTxPackets",nativeTx,64);
     setProperty("MTKAWDLNativeDroppedPackets",nativeDrops,64);
 }
+// Boot-arg amtk_awdl_sky_kick=0 disables the periodic requestDequeue.
+static bool awdlSkywalkKickEnabled()
+{
+    static int value=-1;
+    if(value<0) {
+        int parsed=1;
+        PE_parse_boot_argn("amtk_awdl_sky_kick",&parsed,sizeof(parsed));
+        value=parsed!=0;
+    }
+    return value;
+}
+
+// Arxusion's resumeTxQueueIfNeeded does the same after its own backpressure.
+// Bind the exported symbol directly: under -fapple-kext even a qualified call
+// goes through the qualifier's vtable, i.e. through our header's slot layout.
+extern "C" IOReturn mtkSkywalkTxRequestDequeue(IOSkywalkTxSubmissionQueue *,void *,UInt32)
+    __asm__("__ZN26IOSkywalkTxSubmissionQueue14requestDequeueEPvj");
+
+void AirportMtkAwdlInterface::resumeSkywalk()
+{
+    if(!txSubmit || !enabled || !dataPathEnabled || stopping) return;
+    const uint64_t now=awdlNow();
+    bool kick=false;
+    if(skywalkStalled) {
+        if(queueCount>kDataQueueSize*3/4 || completionCount>=64) return;
+        skywalkStalled=false;
+    } else if(awdlSkywalkKickEnabled() && lastNativeSubmitAt && now>lastNativeSubmitAt &&
+              now-lastNativeSubmitAt>=250000 && now-lastNativeSubmitAt<30000000 &&
+              (!lastSkywalkKickAt || now-lastSkywalkKickAt>=250000) && queueCount<kDataQueueSize/2) {
+        // A transfer went quiet: ask Skywalk once per 250 ms (for 30 s) to
+        // offer anything it still holds. An empty ring makes this a no-op.
+        kick=true; lastSkywalkKickAt=now;
+    } else return;
+    IOReturn status=mtkSkywalkTxRequestDequeue(txSubmit,nullptr,1);
+    if(kick) ++skywalkKicks;
+    else if(status==kIOReturnSuccess) ++skywalkResumes;
+    else { skywalkStalled=true; ++skywalkResumeFailed; }
+}
+
 void AirportMtkAwdlInterface::inputNative(const uint8_t *bytes,size_t length)
 {
     if(!dataPathEnabled || stopping || !rxPool || !rxComplete) return;
@@ -1684,6 +1732,9 @@ void AirportMtkAwdlInterface::service()
     retain(); drainTxStatus(); drainCompletions();
     serviceSyncEnable();
     serviceInGate();
+    // Completions from this invocation stay pending until the next tick
+    // (Skywalk updates its outstanding count after the submit callback).
+    resumeSkywalk();
     // Reset/native-end cleanup can cancel the shared timer. Reconcile the
     // surviving request AFTER that cleanup, without replacing its generation.
     scheduleSyncEnable();
@@ -2059,6 +2110,12 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLIdleCapPeerTxAtUS",idleCapPeerTxAt,64);
     // MtkWireless (SCC): exclusive AP-channel mode during transfers.
     setProperty("MTKAWDLSCCExclusive",sccExclusive);
+    setProperty("MTKAWDLSkywalkStalled",skywalkStalled);
+    setProperty("MTKAWDLSkywalkStalls",skywalkStalls,64);
+    setProperty("MTKAWDLSkywalkResumes",skywalkResumes,64);
+    setProperty("MTKAWDLSkywalkResumeFailed",skywalkResumeFailed,64);
+    setProperty("MTKAWDLSkywalkKicks",skywalkKicks,64);
+    setProperty("MTKAWDLNativeTxCompleteFailed",nativeTxCompleteFailed,64);
     setProperty("MTKAWDLSCCExclusiveMS",(sccExclusiveUS+(sccExclusive && sccExclusiveSince &&
         awdlNow()>sccExclusiveSince ? awdlNow()-sccExclusiveSince : 0))/1000,64);
     setProperty("MTKAWDLSCCExclusiveTransitions",sccExclusiveTransitions,64);
@@ -3831,6 +3888,7 @@ void AirportMtkAwdlInterface::updatePresence(uint64_t now)
             sccExclusiveUS+=now-sccExclusiveSince;
         sccExclusive=wantScc; sccExclusiveSince=wantScc ? now : 0;
         ++sccExclusiveTransitions;
+        hal->awdlSetSccBurst(wantScc);
         densePresence=want;
         applySequence(now);
         return;

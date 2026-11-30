@@ -638,6 +638,11 @@ struct mwx_softc {
     uint8_t sc_awdl_scc_peer_wide_raw; // peer's VHT80 primaries before local gating
     uint64_t sc_awdl_scc_wide_acked, sc_awdl_scc_wide_failed, sc_awdl_scc_wide_windows;
     uint64_t sc_awdl_scc_wide_session_acked, sc_awdl_scc_wide_session_failed;
+    // MtkWireless (SCC burst): while the interface serves only the AP channel
+    // (SCC exclusive), no channel switch can strand queued MPDUs, so AWDL
+    // unicast may keep more TXWIs in flight than amtk_awdl_hw_inflight.
+    bool sc_awdl_scc_burst;
+    uint64_t sc_awdl_scc_burst_tx, sc_awdl_scc_burst_backpressure;
     uint32_t sc_awdl_filter;
     IOLock *sc_awdl_lock;
     uint32_t sc_awdl_epoch;
@@ -11119,6 +11124,7 @@ static uint8_t mwx_awdl_center80(mwx_softc *sc,uint8_t channel)
 }
 
 static uint8_t mwx_awdl_scc_center80(mwx_softc *sc,uint8_t channel);
+static bool mwx_awdl_scc_wide_rx_enabled();
 
 // Same primary-to-bit mapping as the Rust action-frame codec.
 static uint8_t mwx_awdl_vht80_bit(uint8_t channel)
@@ -11133,19 +11139,22 @@ uint8_t MtkMwx::awdlVht80Channels(const uint8_t *peer,uint8_t peerChannels)
     if(!com) return 0;
     uint8_t channels=0;
     const auto &ic=com->sc_ic;
+    uint8_t sccOnly=0;
     if((ic.ic_vht_rx_mcs_map&0xf)==0xa && (ic.ic_vht_tx_mcs_map&0xf)==0xa) {
         constexpr uint8_t primaries[]={36,40,44,48,149,153,157,161};
         for(uint8_t channel : primaries) {
             const uint8_t bit=mwx_awdl_vht80_bit(channel);
-            if((peerChannels&bit) &&
-               (mwx_awdl_center80(com,channel) || mwx_awdl_scc_center80(com,channel)))
-                channels|=bit;
+            if(!(peerChannels&bit)) continue;
+            if(mwx_awdl_center80(com,channel)) channels|=bit;
+            else if(mwx_awdl_scc_center80(com,channel)) { channels|=bit; sccOnly|=bit; }
         }
     }
     com->sc_awdl_peer_wide_channels=channels;
     com->sc_awdl_scc_peer_wide_raw=peerChannels;
     if(channels) memcpy(com->sc_awdl_wide_peer,peer,6);
-    return channels;
+    // TX gating uses every bit; the advertised schedule (our RX width) only
+    // includes SCC-only bits when amtk_awdl_scc_wide_rx=1.
+    return mwx_awdl_scc_wide_rx_enabled() ? channels : uint8_t(channels&~sccOnly);
 }
 
 // MtkWireless (issue #11): boot-arg amtk_awdl_infra_bw=1 requests AP-channel
@@ -11366,6 +11375,37 @@ static bool mwx_awdl_scc_wide_enabled()
     return enabled;
 }
 
+// Advertise our VHT80 schedule for the SCC primary (lets the peer send us
+// 80 MHz PPDUs). Off by default: with it on (2026-11-30, 299f77a) iPhone->Mac
+// slowed from 1-7 s to 4-18 s per 6 MB with MTKAWDLRxVHT80Data 0, while our
+// own VHT80 TX was ACKed without it. Boot-arg amtk_awdl_scc_wide_rx=1 on.
+static bool mwx_awdl_scc_wide_rx_enabled()
+{
+    static int enabled=-1;
+    if(enabled<0) {
+        int value=0;
+        if(!PE_parse_boot_argn("amtk_awdl_scc_wide_rx",&value,sizeof(value))) value=0;
+        enabled=value!=0;
+    }
+    return enabled;
+}
+
+// AWDL unicast TXWIs allowed in flight during SCC exclusive (boot-arg
+// amtk_awdl_scc_inflight, default 256; 0 keeps amtk_awdl_hw_inflight). The
+// pool is shared with infrastructure, so 64 TXWIs always stay free for it.
+static unsigned mwx_awdl_scc_inflight()
+{
+    static int value=-1;
+    if(value<0) {
+        int parsed=256;
+        PE_parse_boot_argn("amtk_awdl_scc_inflight",&parsed,sizeof(parsed));
+        if(parsed<0) parsed=0;
+        if(parsed>MWX_TXWI_MAX-64) parsed=MWX_TXWI_MAX-64;
+        value=parsed;
+    }
+    return static_cast<unsigned>(value);
+}
+
 // Center of the AP's 80 MHz block when SCC AWDL on `channel` may use the
 // VHT80 rungs, else 0. Only the AP's own primary, only while the BSS itself
 // runs VHT80 on a non-DFS 36-48 / 149-161 block: the radio is then already
@@ -11482,6 +11522,14 @@ uint8_t MtkMwx::awdlSccChannel()
     uint8_t channel=mwx_awdl_roc_idle_locked(com,now) ? mwx_awdl_scc_locked(com,now) : 0;
     IOLockUnlock(com->sc_awdl_lock);
     return channel;
+}
+
+void MtkMwx::awdlSetSccBurst(bool on)
+{
+    if(!com || !com->sc_awdl_lock) return;
+    IOLockLock(com->sc_awdl_lock);
+    com->sc_awdl_scc_burst=on;
+    IOLockUnlock(com->sc_awdl_lock);
 }
 
 uint8_t MtkMwx::awdlSccHomeChannel()
@@ -11813,6 +11861,7 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_scc_probe_at=0;
     sc->sc_awdl_scc_probe_tx=0;
     sc->sc_awdl_scc_wide_off=false;
+    sc->sc_awdl_scc_burst=false;
     sc->sc_awdl_scc_wide_session_acked=0;
     sc->sc_awdl_scc_wide_session_failed=0;
     sc->sc_awdl_native_session=mwx_awdl_native_new_session();
@@ -12244,6 +12293,16 @@ void MtkMwx::awdlPublishDiagnostics()
         mwxController()->setProperty("MTKAWDLSCCWideAcked",sccWideAcked,64);
         mwxController()->setProperty("MTKAWDLSCCWideFailed",sccWideFailed,64);
         mwxController()->setProperty("MTKAWDLSCCWideWindows",sccWideWindows,64);
+        mwxController()->setProperty("MTKAWDLSCCWideRx",mwx_awdl_scc_wide_rx_enabled());
+        mwxController()->setProperty("MTKAWDLSCCBurst",com->sc_awdl_scc_burst);
+        mwxController()->setProperty("MTKAWDLSCCInflightLimit",static_cast<uint64_t>(mwx_awdl_scc_inflight()),32);
+        mwxController()->setProperty("MTKAWDLSCCBurstTx",com->sc_awdl_scc_burst_tx,64);
+        mwxController()->setProperty("MTKAWDLSCCBurstBackpressure",com->sc_awdl_scc_burst_backpressure,64);
+        IOLockLock(mwx_txq_lock);
+        const uint64_t txwiInUse=com->sc_txwi.mt_inuse, txwiPeak=com->sc_txwi.mt_peak;
+        IOLockUnlock(mwx_txq_lock);
+        mwxController()->setProperty("MTKTXWIInUse",txwiInUse,32);
+        mwxController()->setProperty("MTKTXWIPeak",txwiPeak,32);
         mwxController()->setProperty("MTKAWDLSCCEnabled",mwx_awdl_scc_enabled());
         mwxController()->setProperty("MTKAWDLSCCChannel",static_cast<uint64_t>(sccChannel),32);
         mwxController()->setProperty("MTKAWDLSCCBlock",static_cast<uint64_t>(sccBlock),32);
@@ -12388,6 +12447,16 @@ IOReturn MtkMwx::awdlTryTransmit(mbuf_t *packet,uint8_t channel)
         }
         inflightLimit = static_cast<unsigned>(limit);
     }
+    bool burst = false;
+    if (unicastData && inflightLimit && com->sc_awdl_scc_burst && mwx_awdl_scc_inflight() > inflightLimit &&
+        com->sc_awdl_lock) {
+        IOLockLock(com->sc_awdl_lock);
+        const uint64_t now = mwx_awdl_now();
+        burst = com->sc_awdl_scc_burst && !com->sc_awdl_roc.canTransmit(channel, now) &&
+            com->sc_awdl_scc_since && com->sc_awdl_scc_channel == channel;
+        IOLockUnlock(com->sc_awdl_lock);
+        if (burst) inflightLimit = mwx_awdl_scc_inflight();
+    }
     bool txFull = mwx_tx_full(com);
     if (!txFull && inflightLimit) {
         IOLockLock(mwx_txq_lock);
@@ -12395,8 +12464,11 @@ IOReturn MtkMwx::awdlTryTransmit(mbuf_t *packet,uint8_t channel)
         IOLockUnlock(mwx_txq_lock);
     }
     if (txFull) {
-        ++com->sc_awdl_tx_backpressure; return kIOReturnNoResources;
+        ++com->sc_awdl_tx_backpressure;
+        if (burst) ++com->sc_awdl_scc_burst_backpressure;
+        return kIOReturnNoResources;
     }
+    if (burst) ++com->sc_awdl_scc_burst_tx;
     mbuf_t attempt=NULL;
     if(mbuf_dup(frame,MBUF_DONTWAIT,&attempt)) {
         ++com->sc_awdl_tx_copy_failed; return kIOReturnNoMemory;

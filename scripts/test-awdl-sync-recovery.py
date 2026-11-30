@@ -245,7 +245,7 @@ def generate(ex):
   uint16_t sc_awdl_ra_last_rate=0;
   uint64_t sc_awdl_rx_wide=0,sc_awdl_peer_seen_at=0;
   uint64_t sc_awdl_scc_since=0,sc_awdl_scc_active_us=0,sc_awdl_scc_roc_left_at=0,sc_awdl_scc_probe_at=0,sc_awdl_scc_probe_tx=0;
-  bool sc_awdl_scc_wide_off=false; uint64_t sc_awdl_scc_wide_session_acked=0,sc_awdl_scc_wide_session_failed=0;
+  bool sc_awdl_scc_wide_off=false; uint64_t sc_awdl_scc_wide_session_acked=0,sc_awdl_scc_wide_session_failed=0; bool sc_awdl_scc_burst=false;
   uint8_t sc_awdl_scc_channel=0; bool sc_awdl_scc_off=false,sc_awdl_scc_verified=false;
   bool sc_awdl_roc_infra_wide=false,sc_awdl_infra_wide_off=false;
   uint64_t sc_awdl_infra_wide_rejects=0,sc_awdl_infra_wide_grants_session=0;

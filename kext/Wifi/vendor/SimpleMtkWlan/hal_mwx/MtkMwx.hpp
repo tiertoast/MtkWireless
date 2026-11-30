@@ -140,6 +140,8 @@ public:
     // The AP channel SCC serves while associated (5 GHz, allowed, SCC on and
     // not fallen back this session), regardless of a ROC in flight; else 0.
     uint8_t awdlSccHomeChannel();
+    // SCC exclusive on/off from the AWDL interface (raises the TX in-flight cap).
+    void awdlSetSccBurst(bool on);
     // Power-save handshake with the AP around off-channel ROC: Sleep sends
     // PM=1 before leaving for `channel` (no-op on the AP's channel), Wake
     // sends PM=0 once no off-channel ROC is pending or granted. Idempotent.

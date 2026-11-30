@@ -381,6 +381,12 @@ private:
     // channel (other slots become 0): no off-channel ROC or PM handshake
     // mid-transfer. Idle, awdld's sequence and the idle cap apply as before.
     bool sccExclusive = false, sccRejecting = false;
+    // Skywalk TX resume: submitNative refused packets (queue or completion
+    // ring full) and Skywalk only retries when told to (requestDequeue).
+    bool skywalkStalled = false;
+    uint64_t skywalkStalls = 0, skywalkResumes = 0, skywalkResumeFailed = 0, skywalkKicks = 0;
+    uint64_t lastNativeSubmitAt = 0, lastSkywalkKickAt = 0, nativeTxCompleteFailed = 0;
+    void resumeSkywalk();
     uint64_t sccExclusiveSince = 0, sccExclusiveUS = 0, sccExclusiveTransitions = 0;
     uint64_t sccRocSkipped = 0, sccPeerRejects = 0;
     unsigned sccPeerGood = 0, sccPeerBad = 0, sccPeerBestSlots = 0;
