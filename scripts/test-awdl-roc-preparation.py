@@ -78,6 +78,7 @@ def fixture():
         helpers += definition(hal, 'class ' + name + ' {', '\n};\n')
     helpers += definition(hal, 'static bool mwx_awdl_infra_joining(mwx_softc *sc)\n')
     helpers += re.search(r'^static const uint32_t mwxAwdlOffChannelMaxMs = \d+;', hal, re.M).group() + '\n'
+    helpers += definition(hal, 'static uint8_t mwx_awdl_infra_channel(mwx_softc *sc)\n')
     for name in ('uint8_t MtkMwx::awdlInfraChannel()', 'void MtkMwx::awdlInfraSleep(',
                  'void MtkMwx::awdlInfraWakeIfIdle()'):
         helpers += definition(hal, name)
@@ -93,7 +94,8 @@ def fixture():
     std::exit(1); } } while(0)
 #define CHECK(c) CHECK_MSG(c, #c)
 using IOReturn=unsigned;
-constexpr IOReturn kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnBadArgument=2;
+constexpr IOReturn kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnBadArgument=2,
+    kIOReturnNotPermitted=3;
 constexpr int IEEE80211_M_STA=1, IEEE80211_S_SCAN=0, IEEE80211_S_AUTH=2,
     IEEE80211_S_ASSOC=3, IEEE80211_S_RUN=4;
 constexpr unsigned IEEE80211_F_RSNON=1, IFF_RUNNING=1, MWX_FLAG_SCANNING=1, MWX_FLAG_BGSCAN=2;
@@ -131,7 +133,8 @@ struct mwx_softc {
     uint64_t sc_awdl_infra_ps_at=0, sc_awdl_infra_ps_failed=0,
         sc_awdl_infra_ps_sleeps=0, sc_awdl_infra_ps_wakes=0,
         sc_awdl_roc_busy_blocked=0, sc_awdl_roc_join_blocked=0,
-        sc_awdl_roc_scan_blocked=0, sc_awdl_roc_pm_blocked=0, sc_awdl_roc_abort_retry_at=0;
+        sc_awdl_roc_scan_blocked=0, sc_awdl_roc_pm_blocked=0, sc_awdl_roc_abort_retry_at=0,
+        sc_awdl_scc_roc_refused=0;
     mtkawdl::Reservation sc_awdl_roc{};
     std::vector<Submission> pm{{0,0}}; // Repeat the final outcome when exhausted.
     unsigned sleepCalls=0, wakeCalls=0, wakeFailures=0, accepted=0, acceptedDuration=0;
@@ -154,6 +157,8 @@ struct MtkMwx {
     explicit MtkMwx(mwx_softc *sc):com(sc) {}
     bool awdlChannelAllowed(uint8_t channel) { return allowed && channel && channel<=165; }
     uint8_t awdlInfraChannel();
+    // SCC (amtk_awdl_scc) modeled off: these cases cover the ROC admission.
+    uint8_t awdlSccHomeChannel() { return 0; }
     void awdlInfraSleep(uint8_t);
     void awdlInfraWakeIfIdle();
 ''' + timing + reserve_decl + r'''

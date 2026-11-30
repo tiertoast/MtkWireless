@@ -376,6 +376,15 @@ private:
     uint8_t remapInfraSlot(uint8_t channel);
     uint8_t sequenceInfra = 0; uint64_t infraSlotRemaps = 0;
     void updatePresence(uint64_t);
+    // MtkWireless (SCC, amtk_awdl_scc): while AWDL data flows and every data
+    // peer's schedule visits the AP channel, advertise and serve only that
+    // channel (other slots become 0): no off-channel ROC or PM handshake
+    // mid-transfer. Idle, awdld's sequence and the idle cap apply as before.
+    bool sccExclusive = false, sccRejecting = false;
+    uint64_t sccExclusiveSince = 0, sccExclusiveUS = 0, sccExclusiveTransitions = 0;
+    uint64_t sccRocSkipped = 0, sccPeerRejects = 0;
+    unsigned sccPeerGood = 0, sccPeerBad = 0, sccPeerBestSlots = 0;
+    bool sccPeersOnChannel(uint8_t channel, uint64_t now);
     // MtkWireless (issue #11): while associated, with awdld's sparse Idle /
     // Low Power sequence and no AWDL data, leave the AP channel at most once
     // per amtk_awdl_idle_gap ms (default 1000, 0 off), alternating channels.

@@ -244,6 +244,8 @@ def generate(ex):
   bool sc_awdl_ra_off=false;
   uint16_t sc_awdl_ra_last_rate=0;
   uint64_t sc_awdl_rx_wide=0,sc_awdl_peer_seen_at=0;
+  uint64_t sc_awdl_scc_since=0,sc_awdl_scc_active_us=0,sc_awdl_scc_roc_left_at=0,sc_awdl_scc_probe_at=0,sc_awdl_scc_probe_tx=0;
+  uint8_t sc_awdl_scc_channel=0; bool sc_awdl_scc_off=false,sc_awdl_scc_verified=false;
   bool sc_awdl_roc_infra_wide=false,sc_awdl_infra_wide_off=false;
   uint64_t sc_awdl_infra_wide_rejects=0,sc_awdl_infra_wide_grants_session=0;
   taskq modelQueue; taskq *sc_nswq=&modelQueue; task sc_newstate_task,sc_scan_task; int sc_ns_arg=0;
@@ -265,8 +267,14 @@ def generate(ex):
     actual += definition(ex, "MwxAwdlInfraOperation")+definition(ex, "MwxAwdlCall")+definition(ex, "MwxAwdlOperation")
     for name in ["mwx_awdl_current", "mwx_append_len", "mwx_append_tlv", "mwx_fill_sta_req_hdr",
                  "mwx_awdl_restore_filter", "mwx_awdl_quiesce", "mwx_awdl_remove_station", "mwx_awdl_remove_context",
-                 "mwx_awdl_ht_enabled", "mwx_awdl_phy", "MtkMwx::awdlEnable", "MtkMwx::awdlIsEnabled", "MtkMwx::awdlGrantSnapshot"]:
+                 "mwx_awdl_ht_enabled", "mwx_awdl_phy", "MtkMwx::awdlEnable", "MtkMwx::awdlIsEnabled"]:
         actual += function(ex, name)
+    # SCC (amtk_awdl_scc) is modeled off, as with amtk_awdl_scc=0: the real
+    # ROC-idle predicate, no SCC channel, so the legacy grant path is tested.
+    actual += function(ex, "mwx_awdl_roc_idle_locked")
+    actual += ("template<class S> static uint8_t mwx_awdl_scc_locked(S *,uint64_t) { return 0; }\n"
+               "template<class S> static void mwx_awdl_scc_grant(S *,uint8_t,uint64_t,mtkawdl::Reservation &) {}\n")
+    actual += function(ex, "MtkMwx::awdlGrantSnapshot")
     # Replace the modeled HAL while retaining the native message boundary.
     # No statement in the production extraction is rewritten.
     message_boundary = L.POST_TYPES.split("IOReturn MtkMwx::awdlEnable(")[0]

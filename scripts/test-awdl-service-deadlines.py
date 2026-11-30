@@ -90,6 +90,11 @@ def boundaries(text, ex):
                ' IOReturn awdlPeer(const uint8_t *,bool add) { gatedBoundary(); auto hook=onPeer; if(hook)hook(add); return add?modelPeerResult:peerDeleteResult; }')
     text = one(text, '  onStart=onEnd=nullptr; radio.onPeer=nullptr; radio.onReserve=nullptr; radio.onReserveTiming=nullptr; radio.wait=nullptr; radio.onEnable=nullptr;',
                '  onStart=onEnd=nullptr; radio.onPeer=nullptr; radio.onReserve=nullptr; radio.onReserveTiming=nullptr; radio.wait=nullptr; radio.onEnable=nullptr; radio.modelAfterTx=nullptr;')
+    # SCC (amtk_awdl_scc) is modeled off, as with amtk_awdl_scc=0: the real
+    # ROC-idle predicate, no SCC channel, so the legacy grant path is tested.
+    text += ex.function(L.HAL, 'mwx_awdl_roc_idle_locked')
+    text += ('template<class S> static uint8_t mwx_awdl_scc_locked(S *,uint64_t) { return 0; }\n'
+             'template<class S> static void mwx_awdl_scc_grant(S *,uint8_t,uint64_t,mtkawdl::Reservation &) {}\n')
     for name in ['awdlCanTransmit', 'awdlGrantSnapshot', 'awdlIsEnabled']:
         text += ex.function(L.HAL, 'MtkMwx::' + name)
     return text

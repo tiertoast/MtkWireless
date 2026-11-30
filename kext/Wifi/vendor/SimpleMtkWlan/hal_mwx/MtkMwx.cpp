@@ -617,6 +617,20 @@ struct mwx_softc {
     bool sc_awdl_infra_ps;
     uint64_t sc_awdl_infra_ps_at, sc_awdl_infra_ps_sleeps, sc_awdl_infra_ps_wakes;
     uint64_t sc_awdl_infra_ps_failed;
+    // MtkWireless (SCC, boot-arg amtk_awdl_scc, default on): associated on a
+    // 5 GHz AP channel, the radio already sits there for the BSS. AWDL
+    // windows on that channel are served without a firmware ROC: an "SCC
+    // grant" (token 0, never a firmware token) stands in for the ROC grant
+    // while no real ROC is pending, granted, draining or being aborted.
+    uint64_t sc_awdl_scc_since;        // start of this SCC interval; 0 = inactive
+    uint8_t sc_awdl_scc_channel;
+    uint8_t sc_awdl_scc_block;         // why SCC is inactive now (mwx_awdl_scc_block_*)
+    bool sc_awdl_scc_off;              // TXS fallback for this AWDL session
+    bool sc_awdl_scc_verified;         // SCC data was ACKed this session
+    uint64_t sc_awdl_scc_roc_left_at;  // last off-channel ROC cancelled/aborted
+    uint64_t sc_awdl_scc_activations, sc_awdl_scc_fallbacks, sc_awdl_scc_active_us;
+    uint64_t sc_awdl_scc_tx_frames, sc_awdl_scc_tx_data, sc_awdl_scc_rx, sc_awdl_scc_roc_refused;
+    uint64_t sc_awdl_scc_probe_at, sc_awdl_scc_probe_acked, sc_awdl_scc_probe_failed, sc_awdl_scc_probe_tx;
     uint32_t sc_awdl_filter;
     IOLock *sc_awdl_lock;
     uint32_t sc_awdl_epoch;
@@ -2540,6 +2554,9 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
             rxi.rxi_chan == sc->sc_awdl_roc.channel) {
             if (sc->sc_awdl_roc_center80) ++sc->sc_awdl_rx_wide;
             else ++sc->sc_awdl_rx_narrow5;
+        } else if (sc->sc_awdl_scc_since && rxi.rxi_chan == sc->sc_awdl_scc_channel) {
+            // MtkWireless (SCC): AWDL frame heard on the BSS channel, no ROC.
+            ++sc->sc_awdl_scc_rx;
         }
         sc->sc_awdl_receive(sc->sc_awdl_context, mtod(m, const uint8_t *),
             mbuf_len(m), rxi.rxi_chan, rxi.rxi_rssi);
@@ -10912,18 +10929,23 @@ bool MtkMwx::awdlInterfaceReady()
     return ready;
 }
 
-uint8_t MtkMwx::awdlInfraChannel()
+static uint8_t mwx_awdl_infra_channel(mwx_softc *sc)
 {
-    if (!com || com->sc_ic.ic_opmode != IEEE80211_M_STA ||
-        com->sc_ic.ic_state != IEEE80211_S_RUN || !com->sc_ic.ic_bss ||
-        !com->sc_ic.ic_bss->ni_chan)
+    if (!sc || sc->sc_ic.ic_opmode != IEEE80211_M_STA ||
+        sc->sc_ic.ic_state != IEEE80211_S_RUN || !sc->sc_ic.ic_bss ||
+        !sc->sc_ic.ic_bss->ni_chan)
         return 0;
     // MtkWireless: a 6 GHz AP channel is never an AWDL channel; 0xff makes
     // every AWDL ROC off-channel (PM handshake, or none with offchan=0).
-    if (IEEE80211_IS_CHAN_6GHZ(com->sc_ic.ic_bss->ni_chan))
+    if (IEEE80211_IS_CHAN_6GHZ(sc->sc_ic.ic_bss->ni_chan))
         return 0xff;
-    unsigned channel = ieee80211_chan2ieee(&com->sc_ic, com->sc_ic.ic_bss->ni_chan);
+    unsigned channel = ieee80211_chan2ieee(&sc->sc_ic, sc->sc_ic.ic_bss->ni_chan);
     return channel <= 165 ? uint8_t(channel) : 0;
+}
+
+uint8_t MtkMwx::awdlInfraChannel()
+{
+    return mwx_awdl_infra_channel(com);
 }
 
 // MtkWireless: authenticating, associating, or associated with the RSN
@@ -11249,14 +11271,153 @@ void MtkMwx::awdlInfraWakeIfIdle()
     if (com->sc_ic.ic_join_diag.Active) ++com->sc_ic.ic_join_diag.InfraPSWakes;
 }
 
-bool MtkMwx::awdlChannelAllowed(uint8_t channel)
+static bool mwx_awdl_channel_allowed(mwx_softc *sc, uint8_t channel)
 {
-    if (!com || !channel || channel>165) return false;
-    const ieee80211_channel *c=&com->sc_ic.ic_channels[channel];
-    return isset(com->sc_ic.ic_chan_active,channel) &&
-        isset(com->sc_ic.ic_chan_avail,channel) && c->ic_freq && c->ic_flags &&
+    if (!sc || !channel || channel>165) return false;
+    const ieee80211_channel *c=&sc->sc_ic.ic_channels[channel];
+    return isset(sc->sc_ic.ic_chan_active,channel) &&
+        isset(sc->sc_ic.ic_chan_avail,channel) && c->ic_freq && c->ic_flags &&
         (IEEE80211_IS_CHAN_2GHZ(c) || IEEE80211_IS_CHAN_5GHZ(c)) &&
         !(c->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS));
+}
+
+bool MtkMwx::awdlChannelAllowed(uint8_t channel)
+{
+    return mwx_awdl_channel_allowed(com, channel);
+}
+
+// MtkWireless (SCC): single-channel AWDL on the AP's channel, after
+// RTLAirLink (Realtek) and AirportMtkWlan (MT7921/MT7922), which both keep
+// the radio on the BSS channel instead of acquiring it per window. On this
+// driver even AP-channel windows used a firmware ROC (20-40 ms grant latency
+// associated, 1.1.2/1.1.3 hardware) and every channel-6 slot a PM handshake
+// plus an 80-160 ms off-channel ROC; MTKAWDLDataTxDeferred grew by 10-17k
+// per 6 MB AirDrop (2026-11-27). The AWDL OMAC/BSS (HW_BSSID_1) and its
+// stations live for the whole AWDL session, independently of any ROC, so
+// while the BSS keeps the radio on its channel, AWDL frames for that channel
+// can be queued directly. Boot-arg amtk_awdl_scc=0 restores the 1.1.3 ROC
+// path exactly. Unverified on hardware.
+static bool mwx_awdl_scc_enabled()
+{
+    static int enabled=-1;
+    if(enabled<0) {
+        int value=1;
+        if(!PE_parse_boot_argn("amtk_awdl_scc",&value,sizeof(value))) value=1;
+        enabled=value!=0;
+    }
+    return enabled;
+}
+
+enum : uint8_t {
+    mwx_awdl_scc_block_off=1,       // boot-arg
+    mwx_awdl_scc_block_state=2,     // AWDL off/stopping, reset, detach
+    mwx_awdl_scc_block_ap=4,        // not associated, or AP not on an allowed 5 GHz channel
+    mwx_awdl_scc_block_join=8,      // AUTH/ASSOC/4-way
+    mwx_awdl_scc_block_scan=16,     // firmware scan owns the radio
+    mwx_awdl_scc_block_roc=32,      // real ROC pending/granted/draining/aborting, or just left
+    mwx_awdl_scc_block_fallback=64, // TXS fallback this session
+};
+
+// Margin after an off-channel ROC ends or is aborted before the radio is
+// assumed back on the BSS channel (awdlInfraWakeIfIdle allows 1 ms).
+static const uint64_t mwxAwdlSccReturnUs=3000;
+// Rolling validity of an SCC grant. Longer than any native AW (presence
+// <= 4 x 16 TU), so radioEnd is the window end, never the SCC grant.
+static const uint64_t mwxAwdlSccHorizonUs=500000;
+
+// Caller holds sc_awdl_lock. Returns the SCC channel, or 0 when the radio
+// must not be assumed on the AP channel right now. Also runs the TXS
+// fallback: SCC data never ACKed within 2 s turns SCC off for the session.
+static uint8_t mwx_awdl_scc_locked(mwx_softc *sc, uint64_t now)
+{
+    uint8_t block=0;
+    if(!mwx_awdl_scc_enabled()) block|=mwx_awdl_scc_block_off;
+    if(!sc->sc_awdl_enabled || sc->sc_awdl_stopping || sc->sc_resetting || sc->sc_detaching)
+        block|=mwx_awdl_scc_block_state;
+    if(sc->sc_awdl_scc_off) block|=mwx_awdl_scc_block_fallback;
+    const uint8_t infra=mwx_awdl_infra_channel(sc);
+    if(!infra || infra==0xff || infra<36 || !mwx_awdl_channel_allowed(sc,infra))
+        block|=mwx_awdl_scc_block_ap;
+    if(mwx_awdl_infra_joining(sc)) block|=mwx_awdl_scc_block_join;
+    if(sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN)) block|=mwx_awdl_scc_block_scan;
+    const mtkawdl::Reservation &roc=sc->sc_awdl_roc;
+    if(sc->sc_awdl_roc_abort_pending || sc->sc_awdl_roc_draining || roc.pending ||
+       (roc.granted && roc.channel!=infra && now<roc.deadline+mwxAwdlSccReturnUs) ||
+       (sc->sc_awdl_scc_roc_left_at && now<sc->sc_awdl_scc_roc_left_at+mwxAwdlSccReturnUs))
+        block|=mwx_awdl_scc_block_roc;
+    if(!block && !sc->sc_awdl_scc_verified && sc->sc_awdl_scc_probe_at) {
+        const uint64_t acked=sc->sc_awdl_tx_status.dataAcked-sc->sc_awdl_scc_probe_acked;
+        const uint64_t failed=sc->sc_awdl_tx_status.dataFailed-sc->sc_awdl_scc_probe_failed;
+        if(acked>=8) sc->sc_awdl_scc_verified=true;
+        else if(!acked && now-sc->sc_awdl_scc_probe_at>=2000000 &&
+                (failed>=16 || sc->sc_awdl_scc_probe_tx>=64)) {
+            sc->sc_awdl_scc_off=true;
+            ++sc->sc_awdl_scc_fallbacks;
+            block|=mwx_awdl_scc_block_fallback;
+            MWX_DEV_LOG(sc,"AWDL SCC fallback: %llu data frames, 0 acked, %llu failed\n",
+                sc->sc_awdl_scc_probe_tx,failed);
+        }
+    }
+    sc->sc_awdl_scc_block=block;
+    if(block) {
+        if(sc->sc_awdl_scc_since) {
+            if(now>sc->sc_awdl_scc_since) sc->sc_awdl_scc_active_us+=now-sc->sc_awdl_scc_since;
+            sc->sc_awdl_scc_since=0;
+        }
+        return 0;
+    }
+    if(!sc->sc_awdl_scc_since || sc->sc_awdl_scc_channel!=infra) {
+        if(sc->sc_awdl_scc_since && now>sc->sc_awdl_scc_since)
+            sc->sc_awdl_scc_active_us+=now-sc->sc_awdl_scc_since;
+        // A new SCC interval is a new grant identity for the AW timeline.
+        sc->sc_awdl_scc_since=now ? now : 1;
+        sc->sc_awdl_scc_channel=infra;
+        ++sc->sc_awdl_scc_activations;
+        // The TX ladder follows the radio: 5 GHz, BSS tuning, 20 MHz AWDL rates.
+        sc->sc_awdl_tx_status.band2g=false;
+        sc->sc_awdl_tx_status.wide=false;
+    }
+    return infra;
+}
+
+// No real ROC pending or still granted: only then may an SCC grant stand in.
+static bool mwx_awdl_roc_idle_locked(mwx_softc *sc, uint64_t now)
+{
+    const mtkawdl::Reservation &roc=sc->sc_awdl_roc;
+    return !roc.pending && !(roc.granted && now<roc.deadline);
+}
+
+static void mwx_awdl_scc_grant(mwx_softc *sc, uint8_t channel, uint64_t now,
+    mtkawdl::Reservation &grant)
+{
+    grant={};
+    grant.deadline=now+mwxAwdlSccHorizonUs;
+    grant.grantObservedAt=sc->sc_awdl_scc_since;
+    grant.requestedAt=sc->sc_awdl_scc_since;
+    grant.token=0;   // firmware ROC tokens are 1..255
+    grant.channel=channel;
+    grant.granted=true;
+}
+
+uint8_t MtkMwx::awdlSccChannel()
+{
+    if(!com || !com->sc_awdl_lock) return 0;
+    IOLockLock(com->sc_awdl_lock);
+    const uint64_t now=mwx_awdl_now();
+    uint8_t channel=mwx_awdl_roc_idle_locked(com,now) ? mwx_awdl_scc_locked(com,now) : 0;
+    IOLockUnlock(com->sc_awdl_lock);
+    return channel;
+}
+
+uint8_t MtkMwx::awdlSccHomeChannel()
+{
+    if(!com || !com->sc_awdl_lock || !mwx_awdl_scc_enabled()) return 0;
+    IOLockLock(com->sc_awdl_lock);
+    const bool off=com->sc_awdl_scc_off;
+    IOLockUnlock(com->sc_awdl_lock);
+    if(off) return 0;
+    const uint8_t infra=mwx_awdl_infra_channel(com);
+    return infra && infra!=0xff && infra>=36 && mwx_awdl_channel_allowed(com,infra) ? infra : 0;
 }
 
 static int mwx_awdl_abort(mwx_softc *sc)
@@ -11278,6 +11439,9 @@ static int mwx_awdl_abort(mwx_softc *sc)
     bool abortPending=sc->sc_awdl_roc_abort_pending;
     uint8_t token=sc->sc_awdl_roc_abort_token;
     uint32_t epoch=sc->sc_awdl_epoch;
+    // MtkWireless (SCC): the radio returns to the BSS channel only after the
+    // firmware processes this abort; hold SCC grants off until then.
+    if(reserved) sc->sc_awdl_scc_roc_left_at=mwx_awdl_now();
     sc->sc_awdl_roc.cancel();
     bool drain=abortPending && wasGranted && !sc->sc_detaching && !sc->sc_resetting;
     if(drain) sc->sc_awdl_roc_draining=true;
@@ -11316,6 +11480,7 @@ static int mwx_awdl_abort(mwx_softc *sc)
     else ++sc->sc_awdl_roc_abort_submitted;
     sc->sc_awdl_roc_abort_status=rv;
     if(sc->sc_awdl_epoch==epoch && sc->sc_awdl_roc_abort_token==token) {
+        sc->sc_awdl_scc_roc_left_at=now ? now : 1;
         // A failed enqueue does not release firmware ownership. Keep the
         // cancelled token for retry before allowing any replacement acquire.
         sc->sc_awdl_roc_abort_pending=rv!=0;
@@ -11560,6 +11725,18 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_rx_wide=0;
     sc->sc_awdl_peer_seen_at=0;
     sc->sc_ic.ic_awdl_data_at=0;
+    // MtkWireless (SCC): per-session state; counters stay cumulative.
+    if(sc->sc_awdl_scc_since) {
+        const uint64_t at=mwx_awdl_now();
+        if(at>sc->sc_awdl_scc_since) sc->sc_awdl_scc_active_us+=at-sc->sc_awdl_scc_since;
+    }
+    sc->sc_awdl_scc_since=0;
+    sc->sc_awdl_scc_channel=0;
+    sc->sc_awdl_scc_off=false;
+    sc->sc_awdl_scc_verified=false;
+    sc->sc_awdl_scc_roc_left_at=0;
+    sc->sc_awdl_scc_probe_at=0;
+    sc->sc_awdl_scc_probe_tx=0;
     sc->sc_awdl_native_session=mwx_awdl_native_new_session();
     sc->sc_awdl_enabled=true;
     IOLockUnlock(sc->sc_awdl_lock);
@@ -11616,6 +11793,14 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     // MtkWireless: away from the AP's channel only after it was told we
     // sleep and that null frame had ~2ms to go out; keep the visit short.
     uint8_t infra=awdlInfraChannel();
+    // MtkWireless (SCC): the BSS already holds the radio on its channel;
+    // a ROC there would only add 20-40 ms of grant latency per window.
+    if(infra && channel==infra && channel==awdlSccHomeChannel()) {
+        IOLockLock(com->sc_awdl_lock);
+        ++com->sc_awdl_scc_roc_refused;
+        IOLockUnlock(com->sc_awdl_lock);
+        return kIOReturnNotPermitted;
+    }
     if(infra && channel!=infra) {
         if(!mwx_awdl_offchan_enabled()) return kIOReturnBadArgument;
         if(!mwx_infra_ps(com)) awdlInfraSleep(channel);
@@ -11743,8 +11928,12 @@ bool MtkMwx::awdlCanTransmit(uint8_t channel)
 {
     if(!com || !com->sc_awdl_lock) return false;
     IOLockLock(com->sc_awdl_lock);
+    const uint64_t now=mwx_awdl_now();
     bool ready=com->sc_awdl_enabled && !com->sc_resetting && !com->sc_detaching &&
-        !com->sc_awdl_stopping && com->sc_awdl_roc.canTransmit(channel,mwx_awdl_now());
+        !com->sc_awdl_stopping;
+    if(ready && !com->sc_awdl_roc.canTransmit(channel,now))
+        ready=mwx_awdl_roc_idle_locked(com,now) && channel &&
+            mwx_awdl_scc_locked(com,now)==channel;
     IOLockUnlock(com->sc_awdl_lock);
     return ready;
 }
@@ -11755,7 +11944,17 @@ bool MtkMwx::awdlGrantSnapshot(mtkawdl::Reservation &grant)
     IOLockLock(com->sc_awdl_lock);
     bool ready=com->sc_awdl_enabled && !com->sc_resetting && !com->sc_detaching &&
         !com->sc_awdl_stopping;
-    if(ready) grant=com->sc_awdl_roc;
+    if(ready) {
+        grant=com->sc_awdl_roc;
+        // MtkWireless (SCC): with no real ROC in play, report the BSS-held
+        // channel as a grant with token 0. Callers compare token and
+        // grantObservedAt, so each SCC interval is one stable identity.
+        const uint64_t now=mwx_awdl_now();
+        if(mwx_awdl_roc_idle_locked(com,now)) {
+            const uint8_t channel=mwx_awdl_scc_locked(com,now);
+            if(channel) mwx_awdl_scc_grant(com,channel,now,grant);
+        }
+    }
     IOLockUnlock(com->sc_awdl_lock);
     return ready;
 }
@@ -11941,6 +12140,33 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLROCPMSubmittedAtUS",timing.pmAtUS,64);
     mwxController()->setProperty("MTKAWDLROCPMBlocked",com->sc_awdl_roc_pm_blocked,64);
     mwxController()->setProperty("MTKAWDLBSSBaseChannel",static_cast<uint64_t>(com->sc_awdl_channel),32);
+    {
+        // MtkWireless (SCC): single-channel AWDL on the AP channel.
+        IOLockLock(com->sc_awdl_lock);
+        const uint64_t now=mwx_awdl_now();
+        const uint8_t sccChannel=mwx_awdl_roc_idle_locked(com,now) ? mwx_awdl_scc_locked(com,now) : 0;
+        const uint8_t sccBlock=com->sc_awdl_scc_block;
+        const bool sccOff=com->sc_awdl_scc_off, sccVerified=com->sc_awdl_scc_verified;
+        const uint64_t sccActiveUS=com->sc_awdl_scc_active_us+
+            (com->sc_awdl_scc_since && now>com->sc_awdl_scc_since ? now-com->sc_awdl_scc_since : 0);
+        const uint64_t sccActivations=com->sc_awdl_scc_activations, sccFallbacks=com->sc_awdl_scc_fallbacks,
+            sccTx=com->sc_awdl_scc_tx_frames, sccTxData=com->sc_awdl_scc_tx_data, sccRx=com->sc_awdl_scc_rx,
+            sccRocRefused=com->sc_awdl_scc_roc_refused, sccProbeTx=com->sc_awdl_scc_probe_tx;
+        IOLockUnlock(com->sc_awdl_lock);
+        mwxController()->setProperty("MTKAWDLSCCEnabled",mwx_awdl_scc_enabled());
+        mwxController()->setProperty("MTKAWDLSCCChannel",static_cast<uint64_t>(sccChannel),32);
+        mwxController()->setProperty("MTKAWDLSCCBlock",static_cast<uint64_t>(sccBlock),32);
+        mwxController()->setProperty("MTKAWDLSCCFallbackOff",sccOff);
+        mwxController()->setProperty("MTKAWDLSCCVerified",sccVerified);
+        mwxController()->setProperty("MTKAWDLSCCActiveMS",sccActiveUS/1000,64);
+        mwxController()->setProperty("MTKAWDLSCCActivations",sccActivations,64);
+        mwxController()->setProperty("MTKAWDLSCCFallbacks",sccFallbacks,64);
+        mwxController()->setProperty("MTKAWDLSCCTxFrames",sccTx,64);
+        mwxController()->setProperty("MTKAWDLSCCTxData",sccTxData,64);
+        mwxController()->setProperty("MTKAWDLSCCRx",sccRx,64);
+        mwxController()->setProperty("MTKAWDLSCCROCRefused",sccRocRefused,64);
+        mwxController()->setProperty("MTKAWDLSCCProbeTx",sccProbeTx,64);
+    }
     mwxController()->setProperty("MTKAWDLROCSubmitted",com->sc_awdl_roc_submitted,64);
     mwxController()->setProperty("MTKAWDLROCSendFailed",com->sc_awdl_roc_send_failed,64);
     mwxController()->setProperty("MTKAWDLROCScanBlocked",com->sc_awdl_roc_scan_blocked,64);
@@ -12118,6 +12344,28 @@ IOReturn MtkMwx::awdlTryTransmit(mbuf_t *packet,uint8_t channel)
         ++com->sc_awdl_tx_dma_failed; return kIOReturnNoResources;
     }
     ++com->sc_awdl_tx_submitted;
+    // MtkWireless (SCC): count frames queued under an SCC grant, and arm the
+    // TXS check with the first unicast data frame of the session.
+    IOLockLock(com->sc_awdl_lock);
+    {
+        const uint64_t now=mwx_awdl_now();
+        if(!com->sc_awdl_roc.canTransmit(channel,now) && com->sc_awdl_scc_since &&
+           com->sc_awdl_scc_channel==channel) {
+            ++com->sc_awdl_scc_tx_frames;
+            if(unicastData) {
+                ++com->sc_awdl_scc_tx_data;
+                if(!com->sc_awdl_scc_verified) {
+                    if(!com->sc_awdl_scc_probe_at) {
+                        com->sc_awdl_scc_probe_at=now ? now : 1;
+                        com->sc_awdl_scc_probe_acked=com->sc_awdl_tx_status.dataAcked;
+                        com->sc_awdl_scc_probe_failed=com->sc_awdl_tx_status.dataFailed;
+                    }
+                    ++com->sc_awdl_scc_probe_tx;
+                }
+            }
+        }
+    }
+    IOLockUnlock(com->sc_awdl_lock);
     if(((mwx_node *)node)->flags & mwx_node::kAwdlTxBa) ++com->sc_awdl_tx_ba_frames;
     mbuf_freem(frame); *packet=NULL; return kIOReturnSuccess;
 }

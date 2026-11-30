@@ -2057,6 +2057,16 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLIdleCapVisits",idleCapVisits,64);
     setProperty("MTKAWDLIdleCapBlocked",idleCapBlocked,64);
     setProperty("MTKAWDLIdleCapPeerTxAtUS",idleCapPeerTxAt,64);
+    // MtkWireless (SCC): exclusive AP-channel mode during transfers.
+    setProperty("MTKAWDLSCCExclusive",sccExclusive);
+    setProperty("MTKAWDLSCCExclusiveMS",(sccExclusiveUS+(sccExclusive && sccExclusiveSince &&
+        awdlNow()>sccExclusiveSince ? awdlNow()-sccExclusiveSince : 0))/1000,64);
+    setProperty("MTKAWDLSCCExclusiveTransitions",sccExclusiveTransitions,64);
+    setProperty("MTKAWDLSCCROCSkipped",sccRocSkipped,64);
+    setProperty("MTKAWDLSCCPeerRejects",sccPeerRejects,64);
+    setProperty("MTKAWDLSCCPeerGood",static_cast<uint64_t>(sccPeerGood),32);
+    setProperty("MTKAWDLSCCPeerBad",static_cast<uint64_t>(sccPeerBad),32);
+    setProperty("MTKAWDLSCCPeerBestSlots",static_cast<uint64_t>(sccPeerBestSlots),32);
     setProperty("MTKAWDLHostRole",static_cast<uint64_t>(state.syncRole),32);
     unsigned peers=0;
     for(unsigned i=0;i<mtkawdl::maxPeers;++i) if(state.peers[i].used) ++peers;
@@ -2111,7 +2121,11 @@ void AirportMtkAwdlInterface::serviceClockReacquisition(uint64_t now)
     // A C++ snapshot guards RF ownership; Rust checks the clock hold, native
     // controls and the latest sample's parent/root before moving the clock.
     mtkawdl::Reservation live={};
-    if(hal->awdlGrantSnapshot(live) && !((live.pending || live.granted) && now<live.deadline) &&
+    // An SCC grant (token 0) owns no firmware RF interval; awTimeline.open
+    // above already excludes an open native window.
+    if(hal->awdlGrantSnapshot(live) &&
+       ((live.granted && !live.token && !live.pending) ||
+        !((live.pending || live.granted) && now<live.deadline)) &&
        mtk_awdl_reacquire_native_clock(&state,now)) {
         recovery.lastAt=now;
         recovery.watching=true;
@@ -2470,7 +2484,8 @@ void AirportMtkAwdlInterface::serviceInGate()
         }
         if(forwardTimingContextSet && forwardTimingContext==forwardContext) {
             forward.observeReservation(state,grant,now);
-            if(grant.granted && grant.grantObservedAt && grant.grantObservedAt!=forwardGrantObservedAt) {
+            // Token 0 is an SCC grant: no firmware response latency to learn.
+            if(grant.granted && grant.token && grant.grantObservedAt && grant.grantObservedAt!=forwardGrantObservedAt) {
                 forwardGrantObservedAt=grant.grantObservedAt;
                 forwardTiming.observeRetained(grant.channel,grant.responseDelayUS,reserveWaitUS);
             }
@@ -2478,7 +2493,7 @@ void AirportMtkAwdlInterface::serviceInGate()
     }
     MtkMwx::AwdlRocTiming timing={};
     if(hal->awdlRocTimingSnapshot(timing)) rocTrace.observe(timing);
-    if(grant.granted && grant.grantObservedAt && grant.grantObservedAt!=grantLatencyObservedAt) {
+    if(grant.granted && grant.token && grant.grantObservedAt && grant.grantObservedAt!=grantLatencyObservedAt) {
         grantLatencyObservedAt=grant.grantObservedAt;
         // Accepted response latency is measured from submission, independently
         // of the preceding synchronous RLM wait.
@@ -2559,6 +2574,15 @@ void AirportMtkAwdlInterface::serviceInGate()
                     return;
                 }
                 timer->setTimeoutMS(1); return;
+            }
+            if(target.channel==hal->awdlSccHomeChannel()) {
+                // MtkWireless (SCC): the BSS keeps the radio on this channel;
+                // its windows open on the SCC grant once no ROC is in play.
+                // Never ROC for it (the HAL refuses as well).
+                ++sccRocSkipped;
+                const uint64_t wait=target.start>now ? target.start-now : 1000;
+                timer->setTimeoutUS(static_cast<uint32_t>(wait<2000 ? wait : 2000));
+                return;
             }
             if(target.start>now && mtkawdl::grantCoversWindow(target,grant,target.start)) {
                 // An early grant is for the upcoming EAW. Do not repeatedly
@@ -3742,7 +3766,32 @@ void AirportMtkAwdlInterface::applySequence(uint64_t now)
     }
     if(remapped) ++infraSlotRemaps;
     uint8_t channel=mtkawdl::dataChannel(s);
+    if(sccExclusive && sequenceInfra && sequenceInfra<=165) {
+        // MtkWireless (SCC): we stay on the AP channel in every slot. Never
+        // advertise a channel we will not visit: peers would send there.
+        for(unsigned i=0;i<s.count && i<16;++i)
+            s.channels[i]=(!s.channels[i] || s.channels[i]==sequenceInfra) ? sequenceInfra : 0;
+        state.setSequence(s,now);
+        return;
+    }
     state.setSequence(densePresence ? mtkawdl::denseSequence(s,channel) : s,now);
+}
+// MtkWireless (SCC): every live data peer with a known schedule must be on
+// `channel` in at least 8 of the next 32 AWs (25%), else we would starve it.
+bool AirportMtkAwdlInterface::sccPeersOnChannel(uint8_t channel, uint64_t now)
+{
+    unsigned good=0, bad=0, best=0;
+    for(unsigned i=0;i<mtkawdl::maxPeers;++i) {
+        const mtkawdl::Peer &p=state.peers[i];
+        if(!p.used || dataPeers.find(p.mac,now)<0 || !peerScheduleKnown(p,now)) continue;
+        unsigned slots=0;
+        for(unsigned k=0;k<32;++k)
+            if(p.channel(now+uint64_t(k)*16384)==channel) ++slots;
+        if(slots>best) best=slots;
+        if(slots>=8) ++good; else ++bad;
+    }
+    sccPeerGood=good; sccPeerBad=bad; sccPeerBestSlots=best;
+    return good && !bad;
 }
 // awdld keeps its idle sequence (2 of 16 EAWs on the data channel) during
 // AirDrop; peers send only in EAWs we advertise. While a transfer runs
@@ -3758,6 +3807,34 @@ void AirportMtkAwdlInterface::updatePresence(uint64_t now)
     bool busy=trafficActive || (presenceActiveAt && now-presenceActiveAt<2000000);
     uint8_t channel=hostSequenceValid ? mtkawdl::dataChannel(hostSequence) : 0;
     bool want=busy && channel && hal->awdlDensePresenceAllowed(channel);
+    // MtkWireless (SCC): queued unicast data for a live data peer also counts
+    // as a transfer, so the first frames do not wait for an off-channel ROC.
+    bool sccBusy=busy;
+    for(unsigned i=0;!sccBusy && i<queueCount;++i) {
+        const unsigned index=(queueHead+i)%kDataQueueSize;
+        if(now>=queueDeadline[index]) continue;
+        const auto *frame=static_cast<const uint8_t *>(mbuf_data(queue[index]));
+        if((frame[0]&0x0c)==0x08 && mtkawdl::unicast(frame+4) && dataPeers.find(frame+4,now)>=0)
+            sccBusy=true;
+    }
+    const uint8_t home=hal->awdlSccHomeChannel();
+    bool wantScc=false, rejected=false;
+    if(home && hostSequenceValid && sccBusy) {
+        wantScc=sccPeersOnChannel(home,now);
+        rejected=!wantScc;
+    }
+    // Count each start of a rejection, not every service tick.
+    if(rejected && !sccRejecting) ++sccPeerRejects;
+    sccRejecting=rejected;
+    if(wantScc!=sccExclusive) {
+        if(sccExclusive && sccExclusiveSince && now>sccExclusiveSince)
+            sccExclusiveUS+=now-sccExclusiveSince;
+        sccExclusive=wantScc; sccExclusiveSince=wantScc ? now : 0;
+        ++sccExclusiveTransitions;
+        densePresence=want;
+        applySequence(now);
+        return;
+    }
     if(want==densePresence) {
         // The AP channel changed (join, roam, leave): redo the slot mapping.
         if(hal->awdlInfraChannel()!=sequenceInfra) applySequence(now);

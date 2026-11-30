@@ -474,6 +474,8 @@ HAL_AFTER_ABI = r'''
  void awdlNotePeer() {}
  uint8_t awdlVht80Channels(const uint8_t*,uint8_t channels) { return channels; }
  bool awdlDensePresenceAllowed(uint8_t) { return dense; }
+ // SCC (amtk_awdl_scc) modeled off: the legacy ROC path is what these tests cover.
+ uint8_t awdlSccHomeChannel() { return 0; }
  bool awdlIsEnabled() { return on; }
  bool awdlGrantSnapshot(mtkawdl::Reservation &out) { out=grant; return on; }
  bool awdlRocTimingSnapshot(AwdlRocTiming &);

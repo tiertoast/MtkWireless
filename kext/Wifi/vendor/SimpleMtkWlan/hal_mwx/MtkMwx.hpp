@@ -134,6 +134,12 @@ public:
     uint8_t awdlOnlyChannel();
     // Allowed and, if awdlOnlyChannel() is set, equal to it.
     bool awdlChannelReachable(uint8_t channel);
+    // MtkWireless (SCC, amtk_awdl_scc): the AP channel while AWDL may use it
+    // without a ROC right now (no real ROC in play, no scan/join), else 0.
+    uint8_t awdlSccChannel();
+    // The AP channel SCC serves while associated (5 GHz, allowed, SCC on and
+    // not fallen back this session), regardless of a ROC in flight; else 0.
+    uint8_t awdlSccHomeChannel();
     // Power-save handshake with the AP around off-channel ROC: Sleep sends
     // PM=1 before leaving for `channel` (no-op on the AP's channel), Wake
     // sends PM=0 once no off-channel ROC is pending or granted. Idempotent.
