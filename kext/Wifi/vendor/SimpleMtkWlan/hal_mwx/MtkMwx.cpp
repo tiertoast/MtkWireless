@@ -661,6 +661,11 @@ struct mwx_softc {
     // 20/40/80/160, NSS 1/2, MCS 0-15 (HT index or VHT MCS).
     uint64_t sc_awdl_rx_phy[27];
     uint32_t sc_awdl_rx_last_rate;
+    // MtkWireless (firmware RA, amtk_awdl_ra=1 default since 2026-11-30):
+    // AWDL BSS sent as Arxusion's verified AP-role connected profile (phymode
+    // A|AN|AC). 1 = accepted, 2 = refused -> original P2P BSS and RA off.
+    uint8_t sc_awdl_ra_bss;
+    uint64_t sc_awdl_ra_txs_legacy, sc_awdl_ra_txs_ht, sc_awdl_ra_offs;
 
     uint64_t sc_awdl_amsdu_session_acked, sc_awdl_amsdu_session_failed;
     uint32_t sc_awdl_filter;
@@ -1112,6 +1117,8 @@ int	mwx_mcu_send_mbuf(struct mwx_softc *, uint32_t, struct mbuf *, int *);
 int	mwx_mcu_send_msg(struct mwx_softc *, uint32_t, void *, size_t, int *);
 int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
 static int mwx_send_assoc_status(struct mwx_softc *, uint32_t, void *, size_t);
+static bool mwx_awdl_ra_enabled();
+static bool mwx_awdl_txba_enabled();
 int	mwx_mcu_send_mbuf_wait(struct mwx_softc *, uint32_t, struct mbuf *);
 void	mwx_mcu_rx_event(struct mwx_softc *, struct mbuf *);
 int	mwx_mcu_wait_resp_int(struct mwx_softc *, uint32_t, int, uint32_t *);
@@ -6372,6 +6379,19 @@ mt7921_mac_add_txs(struct mwx_softc *sc, const uint32_t *txs_data)
 		uint8_t pid=static_cast<uint8_t>(le32toh(txs_data[3])>>24);
 		if (pid==mtkawdl::txPidUnicast && ((status>>23)&3)<=1)
 			sc->sc_awdl_ra_last_rate=static_cast<uint16_t>(status&0x3fff);
+		// MtkWireless (firmware RA): 2026-11-25 RA stayed on legacy OFDM. If
+		// 128 sampled unicast TXS show no HT/VHT rate while RA is on, use the
+		// fixed ladder for the rest of the AWDL session.
+		if (pid==mtkawdl::txPidUnicast && ((status>>23)&3)<=1 &&
+		    mwx_awdl_ra_enabled() && !sc->sc_awdl_ra_off) {
+			if (((status>>6)&0xf) >= MT_PHY_TYPE_HT) ++sc->sc_awdl_ra_txs_ht;
+			else ++sc->sc_awdl_ra_txs_legacy;
+			if (!sc->sc_awdl_ra_txs_ht && sc->sc_awdl_ra_txs_legacy >= 128) {
+				sc->sc_awdl_ra_off = true; ++sc->sc_awdl_ra_offs;
+				MWX_DEV_LOG(sc, "AWDL firmware RA legacy-only (%llu TXS); fixed ladder\n",
+				    sc->sc_awdl_ra_txs_legacy);
+			}
+		}
 		// MtkWireless (SCC VHT80): unicast data the firmware sent at 80 MHz
 		// (TXS bandwidth bits 29..30 = 2, as mtkawdl TxRate::matches). If
 		// none is ever ACKed, keep 20 MHz for the rest of the session; the
@@ -7698,6 +7718,18 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
         // AWDL has no GO beacon or persistent channel; its radio ownership
         // comes exclusively from the self-contained ROC request/grant.
         basic_req.basic.conn_type = htole32(STA_TYPE_AP | NETWORK_P2P);
+        // MtkWireless (firmware RA): firmware RA only picks modes the BSS
+        // enables. Arxusion's verified MT7922 AWDL profile: AP role,
+        // connected (no beacon-loss timeout in AP role), A/AN/AC, OFDM basic.
+        if (enable && mwx_awdl_ra_enabled() && mwx_awdl_txba_enabled()) {
+            basic_req.basic.conn_type = htole32(STA_TYPE_AP | NETWORK_INFRA);
+            basic_req.basic.conn_state = 0;
+            basic_req.basic.bcn_interval = htole16(100);
+            basic_req.basic.dtim_period = 1;
+            basic_req.basic.phymode = PHY_MODE_A | PHY_MODE_AN | PHY_MODE_AC;
+            basic_req.basic.nonht_basic_phy = htole16(PHY_TYPE_BIT_OFDM);
+            memcpy(basic_req.basic.bssid, mtkawdl::bssid, ETHER_ADDR_LEN);
+        }
     } else switch (sc->sc_ic.ic_opmode) {
 	case IEEE80211_M_MONITOR:
 #ifndef IEEE80211_STA_ONLY
@@ -7767,6 +7799,19 @@ printf("%s: %s cmd %x mvif idx %d omac %d band %d wmm %d\n", DEVNAME(sc), __func
 	}
 
 printf("%s: %s cmd %x wcid %d\n", DEVNAME(sc), __func__, cmd, mn->wcid);
+    if (mvif == &sc->sc_awdl_vif && enable && basic_req.basic.phymode) {
+        rv = mwx_send_assoc_status(sc,cmd,data,len);
+        if (rv == 0) { sc->sc_awdl_ra_bss = 1; return 0; }
+        // Refused: restore the 1.1.3 P2P discovery BSS, fixed-rate ladder.
+        MWX_DEV_LOG(sc, "AWDL RA BSS profile refused rv=%d; P2P BSS, RA off\n", rv);
+        sc->sc_awdl_ra_bss = 2; sc->sc_awdl_ra_off = true;
+        if (sc->sc_awdl_epoch != awdlEpoch) return ECANCELED;
+        basic_req.basic.conn_type = htole32(STA_TYPE_AP | NETWORK_P2P);
+        basic_req.basic.conn_state = 1;
+        basic_req.basic.bcn_interval = 0; basic_req.basic.dtim_period = 0;
+        basic_req.basic.phymode = 0; basic_req.basic.nonht_basic_phy = 0;
+        memset(basic_req.basic.bssid, 0, ETHER_ADDR_LEN);
+    }
 return mvif == &sc->sc_awdl_vif ? mwx_send_assoc_status(sc,cmd,data,len) :
         mwx_mcu_send_wait(sc, cmd, data, len);
 }
@@ -8218,11 +8263,16 @@ static bool mwx_awdl_txba_hwsn_enabled()
 // PHY/RA/STATE). On 2026-11-25 hardware (9ldbi18y), P2P-discovery BSS RA
 // stayed stuck at legacy OFDM 54 Mbps (0x004c) and stalled transfers; keep
 // opt-in (amtk_awdl_ra=1) and default to the VHT 2x2 SGI+LDPC ladder.
+// 2026-11-30: default on again. The 2026-11-25 stall had the AWDL BSS sent
+// with phymode 0 (no HT/VHT), so firmware RA could only pick legacy OFDM.
+// Now the BSS carries A|AN|AC (Arxusion's MT7922 profile), and a TXS check
+// turns RA off for the session if it still reports no HT/VHT rate.
+// RTLAirLink (59 MB/s) also leaves AWDL data rates to firmware RA.
 static bool mwx_awdl_ra_enabled()
 {
     static int value = -1;
     if (value < 0 && !PE_parse_boot_argn("amtk_awdl_ra", &value, sizeof(value)))
-        value = 0;
+        value = 1;
     return value > 0;
 }
 
@@ -11584,7 +11634,12 @@ bool MtkMwx::awdlAmsduAllowed(const uint8_t *mac)
     if(!com->sc_awdl_amsdu_off && !com->sc_awdl_tx_status.band2g) {
         for(unsigned i=0;i<3;++i) {
             if(!com->sc_awdl_peer_used[i] || memcmp(com->sc_awdl_peers[i].ni.ni_macaddr,mac,6)) continue;
-            const uint16_t rate=com->sc_awdl_tx_status.rate(((mwx_node *)&com->sc_awdl_peers[i].ni)->wcid);
+            // Firmware RA: the ladder no longer drives TX; use the last
+            // unicast TXS rate the firmware reported.
+            const bool ra=mwx_awdl_use_ra(com,&com->sc_awdl_peers[i].ni,false,
+                IEEE80211_FC0_TYPE_DATA>>IEEE80211_FC0_TYPE_SHIFT);
+            const uint16_t rate=ra ? com->sc_awdl_ra_last_rate :
+                com->sc_awdl_tx_status.rate(((mwx_node *)&com->sc_awdl_peers[i].ni)->wcid);
             allowed=((rate&MT_TX_RATE_MODE_MASK)>>MT_TX_RATE_MODE_SHIFT)>=MT_PHY_TYPE_HT;
             break;
         }
@@ -11932,6 +11987,9 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_scc_wide_off=false;
     sc->sc_awdl_scc_burst=false;
     sc->sc_awdl_amsdu_off=false;
+    sc->sc_awdl_ra_bss=0;
+    sc->sc_awdl_ra_txs_legacy=0;
+    sc->sc_awdl_ra_txs_ht=0;
     sc->sc_awdl_amsdu_session_acked=0;
     sc->sc_awdl_amsdu_session_failed=0;
     sc->sc_awdl_scc_wide_session_acked=0;
@@ -12465,6 +12523,10 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLRAEnabled",mwx_awdl_ra_enabled() && !com->sc_awdl_ra_off);
     mwxController()->setProperty("MTKAWDLRAOff",com->sc_awdl_ra_off);
     mwxController()->setProperty("MTKAWDLRALastRate",static_cast<uint64_t>(com->sc_awdl_ra_last_rate),32);
+    mwxController()->setProperty("MTKAWDLRABss",static_cast<uint64_t>(com->sc_awdl_ra_bss),32);
+    mwxController()->setProperty("MTKAWDLRATxsHT",com->sc_awdl_ra_txs_ht,64);
+    mwxController()->setProperty("MTKAWDLRATxsLegacy",com->sc_awdl_ra_txs_legacy,64);
+    mwxController()->setProperty("MTKAWDLRAOffs",com->sc_awdl_ra_offs,64);
     const auto &tx=com->sc_awdl_tx_status;
     mwxController()->setProperty("MTKAWDLTXDataAcked",tx.dataAcked,64);
     mwxController()->setProperty("MTKAWDLTXDataFailed",tx.dataFailed,64);
@@ -12846,6 +12908,8 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
         basic->qos=(add && mwx_awdl_txba_enabled()) ? 1 : 0;
         basic->extra_info=htole16(EXTRA_INFO_VER | (add ? EXTRA_INFO_NEW : 0));
         memcpy(basic->peer_addr,address,6);
+        // MtkWireless (firmware RA): AP-role BSS peers are associated (aid 1).
+        if(add && includeRa && com->sc_awdl_ra_bss==1) basic->aid=htole16(1);
         if(add && includeRa && mwx_awdl_txba_enabled()) {
             const bool vht=mwx_awdl_phy()>=1;
             const bool ldpc=mwx_awdl_ldpc_enabled();
@@ -12861,14 +12925,18 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
                 if(ldpc) vhtCap|=IEEE80211_VHTCAP_RXLDPC;
                 auto svht=(sta_rec_vht *)mwx_append_tlv(msg,&count,STA_REC_VHT,sizeof(sta_rec_vht));
                 svht->vht_cap=htole32(vhtCap);
-                // 2 streams MCS 0..9 (code 2 per stream, streams 3..8 = 3).
-                svht->vht_rx_mcs_map=htole16(0xfffa);
-                svht->vht_tx_mcs_map=htole16(0xfffa);
+                // 2 streams MCS 0..8 (code 1): VHT20 MCS 9 is not valid for
+                // 1-2 streams, and RA would otherwise try it (Arxusion: 0xfff5
+                // below 80 MHz). The fixed ladder never asks for VHT20 MCS 9.
+                svht->vht_rx_mcs_map=htole16(0xfff5);
+                svht->vht_tx_mcs_map=htole16(0xfff5);
             }
             auto phy=(sta_rec_phy *)mwx_append_tlv(msg,&count,STA_REC_PHY,sizeof(sta_rec_phy));
             phy->basic_rate=htole16(0x0150);
             phy->phy_type=PHY_TYPE_BIT_OFDM | PHY_TYPE_BIT_HT | (vht ? PHY_TYPE_BIT_VHT : 0);
-            phy->ampdu=3; // 64 KB HT A-MPDU, no min MPDU start spacing
+            // 64 KB HT A-MPDU; Arxusion's verified RA profile adds 8 us MPDU
+            // start spacing (0x1b), as in the iPhone-facing WTBL below.
+            phy->ampdu=0x1b;
             phy->rcpi=0xdc;
             auto ra=(sta_rec_ra_info *)mwx_append_tlv(msg,&count,STA_REC_RA,sizeof(sta_rec_ra_info));
             ra->legacy=htole16(RA_LEGACY_OFDM);
@@ -12897,7 +12965,8 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
             if(mwx_awdl_txba_enabled()) {
                 auto ht=(wtbl_ht *)mwx_append_tlv(msg,&wcount,WTBL_HT,sizeof(wtbl_ht));
                 ht->ht=1; ht->ldpc=mwx_awdl_ldpc_enabled() ? 1 : 0;
-                ht->af=mwx_awdl_phy()>=1 ? 7 : 3; ht->mm=0;
+                ht->af=mwx_awdl_phy()>=1 ? 7 : 3;
+                ht->mm=includeRa ? 6 : 0; // RA profile: 8 us MPDU spacing (Arxusion)
                 wlen+=sizeof(*ht);
                 // MtkWireless: VHT rungs (amtk_awdl_phy >= 1) are aggregated
                 // as VHT A-MPDUs; the MAC needs the peer marked VHT for that.
