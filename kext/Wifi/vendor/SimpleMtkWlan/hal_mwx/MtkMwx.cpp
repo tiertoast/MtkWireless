@@ -631,6 +631,13 @@ struct mwx_softc {
     uint64_t sc_awdl_scc_activations, sc_awdl_scc_fallbacks, sc_awdl_scc_active_us;
     uint64_t sc_awdl_scc_tx_frames, sc_awdl_scc_tx_data, sc_awdl_scc_rx, sc_awdl_scc_roc_refused;
     uint64_t sc_awdl_scc_probe_at, sc_awdl_scc_probe_acked, sc_awdl_scc_probe_failed, sc_awdl_scc_probe_tx;
+    // MtkWireless (SCC VHT80, boot-arg amtk_awdl_scc_wide, default on): with
+    // the BSS at 80 MHz the radio is already tuned to its 80 MHz block, so
+    // AWDL on the AP channel can use the VHT80 rungs with no 80 MHz ROC.
+    bool sc_awdl_scc_wide_off;         // VHT80 TX never ACKed: 20 MHz this session
+    uint8_t sc_awdl_scc_peer_wide_raw; // peer's VHT80 primaries before local gating
+    uint64_t sc_awdl_scc_wide_acked, sc_awdl_scc_wide_failed, sc_awdl_scc_wide_windows;
+    uint64_t sc_awdl_scc_wide_session_acked, sc_awdl_scc_wide_session_failed;
     uint32_t sc_awdl_filter;
     IOLock *sc_awdl_lock;
     uint32_t sc_awdl_epoch;
@@ -6325,6 +6332,24 @@ mt7921_mac_add_txs(struct mwx_softc *sc, const uint32_t *txs_data)
 		uint8_t pid=static_cast<uint8_t>(le32toh(txs_data[3])>>24);
 		if (pid==mtkawdl::txPidUnicast && ((status>>23)&3)<=1)
 			sc->sc_awdl_ra_last_rate=static_cast<uint16_t>(status&0x3fff);
+		// MtkWireless (SCC VHT80): unicast data the firmware sent at 80 MHz
+		// (TXS bandwidth bits 29..30 = 2, as mtkawdl TxRate::matches). If
+		// none is ever ACKed, keep 20 MHz for the rest of the session; the
+		// ladder's own step-down handles occasional losses.
+		if (pid==mtkawdl::txPidUnicast && ((status>>23)&3)<=1 && ((status>>29)&3)==2) {
+			if (status & 0x00070000) {
+				++sc->sc_awdl_scc_wide_failed; ++sc->sc_awdl_scc_wide_session_failed;
+			} else {
+				++sc->sc_awdl_scc_wide_acked; ++sc->sc_awdl_scc_wide_session_acked;
+			}
+			if (!sc->sc_awdl_scc_wide_off && !sc->sc_awdl_scc_wide_session_acked &&
+			    sc->sc_awdl_scc_wide_session_failed>=16) {
+				sc->sc_awdl_scc_wide_off=true;
+				sc->sc_awdl_tx_status.wide=false;
+				MWX_DEV_LOG(sc,"AWDL SCC VHT80 off: %llu wide TXS failed, 0 acked\n",
+				    sc->sc_awdl_scc_wide_session_failed);
+			}
+		}
 		// Native UMI PIDs are deliberately outside the three long-lived AWDL
 		// PIDs. Only a real MPDU TXS can complete one.
 		if (pid>=80 && pid<112 && ((status>>23)&3)<=1 && sc->sc_awdl_lock) {
@@ -11093,6 +11118,8 @@ static uint8_t mwx_awdl_center80(mwx_softc *sc,uint8_t channel)
     return center;
 }
 
+static uint8_t mwx_awdl_scc_center80(mwx_softc *sc,uint8_t channel);
+
 // Same primary-to-bit mapping as the Rust action-frame codec.
 static uint8_t mwx_awdl_vht80_bit(uint8_t channel)
 {
@@ -11110,10 +11137,13 @@ uint8_t MtkMwx::awdlVht80Channels(const uint8_t *peer,uint8_t peerChannels)
         constexpr uint8_t primaries[]={36,40,44,48,149,153,157,161};
         for(uint8_t channel : primaries) {
             const uint8_t bit=mwx_awdl_vht80_bit(channel);
-            if((peerChannels&bit) && mwx_awdl_center80(com,channel)) channels|=bit;
+            if((peerChannels&bit) &&
+               (mwx_awdl_center80(com,channel) || mwx_awdl_scc_center80(com,channel)))
+                channels|=bit;
         }
     }
     com->sc_awdl_peer_wide_channels=channels;
+    com->sc_awdl_scc_peer_wide_raw=peerChannels;
     if(channels) memcpy(com->sc_awdl_wide_peer,peer,6);
     return channels;
 }
@@ -11325,6 +11355,43 @@ static const uint64_t mwxAwdlSccReturnUs=3000;
 // <= 4 x 16 TU), so radioEnd is the window end, never the SCC grant.
 static const uint64_t mwxAwdlSccHorizonUs=500000;
 
+static bool mwx_awdl_scc_wide_enabled()
+{
+    static int enabled=-1;
+    if(enabled<0) {
+        int value=1;
+        if(!PE_parse_boot_argn("amtk_awdl_scc_wide",&value,sizeof(value))) value=1;
+        enabled=value!=0;
+    }
+    return enabled;
+}
+
+// Center of the AP's 80 MHz block when SCC AWDL on `channel` may use the
+// VHT80 rungs, else 0. Only the AP's own primary, only while the BSS itself
+// runs VHT80 on a non-DFS 36-48 / 149-161 block: the radio is then already
+// at that width and center, so nothing is retuned (the 80 MHz ROC that fails
+// on MT7922, see mwx_awdl_phy, is never requested). amtk_awdl_phy=0 or
+// amtk_awdl_ht=0 keep 20 MHz.
+static uint8_t mwx_awdl_scc_center80(mwx_softc *sc,uint8_t channel)
+{
+    if(!mwx_awdl_scc_enabled() || !mwx_awdl_scc_wide_enabled() || mwx_awdl_phy()<1 ||
+       sc->sc_awdl_scc_off || sc->sc_awdl_scc_wide_off || sc->sc_awdl_tx_status.ofdmOnly)
+        return 0;
+    if(!channel || mwx_awdl_infra_channel(sc)!=channel || !mwx_awdl_channel_allowed(sc,channel))
+        return 0;
+    uint8_t first;
+    if(channel>=36 && channel<=48) first=36;
+    else if(channel>=149 && channel<=161) first=149;
+    else return 0;
+    for(unsigned c=first;c<first+16u;c+=4) {
+        uint32_t flags=sc->sc_ic.ic_channels[c].ic_flags;
+        if(!flags || !(flags&IEEE80211_CHAN_VHT80) || mwx_chan_is_dfs((uint8_t)c)) return 0;
+    }
+    const uint8_t center=first+6;
+    if(sc->sc_bss_bw!=CMD_CBW_80MHZ || sc->sc_bss_center!=center) return 0;
+    return center;
+}
+
 // Caller holds sc_awdl_lock. Returns the SCC channel, or 0 when the radio
 // must not be assumed on the AP channel right now. Also runs the TXS
 // fallback: SCC data never ACKed within 2 s turns SCC off for the session.
@@ -11373,10 +11440,18 @@ static uint8_t mwx_awdl_scc_locked(mwx_softc *sc, uint64_t now)
         sc->sc_awdl_scc_since=now ? now : 1;
         sc->sc_awdl_scc_channel=infra;
         ++sc->sc_awdl_scc_activations;
-        // The TX ladder follows the radio: 5 GHz, BSS tuning, 20 MHz AWDL rates.
+        // The TX ladder follows the radio: 5 GHz, BSS tuning.
         sc->sc_awdl_tx_status.band2g=false;
         sc->sc_awdl_tx_status.wide=false;
     }
+    // VHT80 rungs only toward a peer that advertises VHT80 on this primary
+    // (awdlVht80Channels); the TXWI builder drops a wide rung to 6 Mbps for
+    // any other peer. phy 2 opens the wide rungs in the ladder while `wide`.
+    const bool wide=mwx_awdl_scc_center80(sc,infra) &&
+        (sc->sc_awdl_peer_wide_channels & mwx_awdl_vht80_bit(infra));
+    if(wide && !sc->sc_awdl_tx_status.wide) ++sc->sc_awdl_scc_wide_windows;
+    sc->sc_awdl_tx_status.wide=wide;
+    sc->sc_awdl_tx_status.phy=wide ? 2 : mwx_awdl_phy();
     return infra;
 }
 
@@ -11737,6 +11812,9 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_scc_roc_left_at=0;
     sc->sc_awdl_scc_probe_at=0;
     sc->sc_awdl_scc_probe_tx=0;
+    sc->sc_awdl_scc_wide_off=false;
+    sc->sc_awdl_scc_wide_session_acked=0;
+    sc->sc_awdl_scc_wide_session_failed=0;
     sc->sc_awdl_native_session=mwx_awdl_native_new_session();
     sc->sc_awdl_enabled=true;
     IOLockUnlock(sc->sc_awdl_lock);
@@ -12152,7 +12230,20 @@ void MtkMwx::awdlPublishDiagnostics()
         const uint64_t sccActivations=com->sc_awdl_scc_activations, sccFallbacks=com->sc_awdl_scc_fallbacks,
             sccTx=com->sc_awdl_scc_tx_frames, sccTxData=com->sc_awdl_scc_tx_data, sccRx=com->sc_awdl_scc_rx,
             sccRocRefused=com->sc_awdl_scc_roc_refused, sccProbeTx=com->sc_awdl_scc_probe_tx;
+        const uint8_t sccWideCenter=mwx_awdl_scc_center80(com,mwx_awdl_infra_channel(com));
+        const bool sccWide=sccChannel && com->sc_awdl_tx_status.wide, sccWideOff=com->sc_awdl_scc_wide_off;
+        const uint8_t sccPeerWideRaw=com->sc_awdl_scc_peer_wide_raw;
+        const uint64_t sccWideAcked=com->sc_awdl_scc_wide_acked, sccWideFailed=com->sc_awdl_scc_wide_failed,
+            sccWideWindows=com->sc_awdl_scc_wide_windows;
         IOLockUnlock(com->sc_awdl_lock);
+        mwxController()->setProperty("MTKAWDLSCCWideEnabled",mwx_awdl_scc_wide_enabled());
+        mwxController()->setProperty("MTKAWDLSCCWideCenter",static_cast<uint64_t>(sccWideCenter),32);
+        mwxController()->setProperty("MTKAWDLSCCWide",sccWide);
+        mwxController()->setProperty("MTKAWDLSCCWideOff",sccWideOff);
+        mwxController()->setProperty("MTKAWDLSCCPeerWideRaw",static_cast<uint64_t>(sccPeerWideRaw),32);
+        mwxController()->setProperty("MTKAWDLSCCWideAcked",sccWideAcked,64);
+        mwxController()->setProperty("MTKAWDLSCCWideFailed",sccWideFailed,64);
+        mwxController()->setProperty("MTKAWDLSCCWideWindows",sccWideWindows,64);
         mwxController()->setProperty("MTKAWDLSCCEnabled",mwx_awdl_scc_enabled());
         mwxController()->setProperty("MTKAWDLSCCChannel",static_cast<uint64_t>(sccChannel),32);
         mwxController()->setProperty("MTKAWDLSCCBlock",static_cast<uint64_t>(sccBlock),32);
