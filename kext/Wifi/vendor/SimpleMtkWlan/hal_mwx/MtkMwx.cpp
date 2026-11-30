@@ -11364,12 +11364,15 @@ static const uint64_t mwxAwdlSccReturnUs=3000;
 // <= 4 x 16 TU), so radioEnd is the window end, never the SCC grant.
 static const uint64_t mwxAwdlSccHorizonUs=500000;
 
+// Default off (A/B, 2026-11-30): with VHT80 TX toward the iPhone, its own
+// AWDL TX to us dropped to ~0.36 MB/s (6 MB in 17-18 s; 1-7 s at 20 MHz in
+// the SCC build), with 0 RX drops on our side. amtk_awdl_scc_wide=1 on.
 static bool mwx_awdl_scc_wide_enabled()
 {
     static int enabled=-1;
     if(enabled<0) {
-        int value=1;
-        if(!PE_parse_boot_argn("amtk_awdl_scc_wide",&value,sizeof(value))) value=1;
+        int value=0;
+        if(!PE_parse_boot_argn("amtk_awdl_scc_wide",&value,sizeof(value))) value=0;
         enabled=value!=0;
     }
     return enabled;
