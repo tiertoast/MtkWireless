@@ -6382,8 +6382,13 @@ mt7921_mac_add_txs(struct mwx_softc *sc, const uint32_t *txs_data)
 		// MtkWireless (firmware RA): 2026-11-25 RA stayed on legacy OFDM. If
 		// 128 sampled unicast TXS show no HT/VHT rate while RA is on, use the
 		// fixed ladder for the rest of the AWDL session.
+		// Only frames that actually went out on RA count: data to a peer with
+		// an active TX BA (mwx_awdl_use_ra). Early frames before BA use the
+		// fixed ladder, which starts at OFDM rungs.
 		if (pid==mtkawdl::txPidUnicast && ((status>>23)&3)<=1 &&
-		    mwx_awdl_ra_enabled() && !sc->sc_awdl_ra_off) {
+		    mwx_awdl_ra_enabled() && !sc->sc_awdl_ra_off &&
+		    wcid>=MWX_WTBL_STA && wcid<MWX_WTBL_STA+3 &&
+		    (sc->sc_awdl_peers[wcid-MWX_WTBL_STA].flags & mwx_node::kAwdlTxBa)) {
 			if (((status>>6)&0xf) >= MT_PHY_TYPE_HT) ++sc->sc_awdl_ra_txs_ht;
 			else ++sc->sc_awdl_ra_txs_legacy;
 			if (!sc->sc_awdl_ra_txs_ht && sc->sc_awdl_ra_txs_legacy >= 128) {
@@ -11896,6 +11901,10 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     mwx_mac_wtbl_update(sc,v.vif_mn.wcid);
     sc->sc_awdl_configured=true;
     mwxController()->setProperty("MTKAWDLFirmwareStage","device-bss");
+    // MtkWireless (firmware RA): per-session RA state is reset BEFORE the BSS
+    // is sent, so its accept/refuse outcome (sc_awdl_ra_bss, sc_awdl_ra_off)
+    // survives into the session and the peers' STA_REC (aid).
+    sc->sc_awdl_ra_bss=0; sc->sc_awdl_ra_off=false;
     int rv=mt7921_mcu_uni_add_dev(sc,&v,&v.vif_mn,1);
     mwxController()->setProperty("MTKAWDLFirmwareTransportStatus",static_cast<uint64_t>(rv),32);
     MWX_DEV_LOG(sc,"AWDL enable device-bss result=%d\n",rv);
@@ -11962,7 +11971,7 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_tx_status.wide=false;
     sc->sc_awdl_roc_center80=0;
     sc->sc_awdl_wide_off=false;
-    sc->sc_awdl_ra_off=false;
+    // sc_awdl_ra_off is reset before the BSS is sent (see above).
     sc->sc_awdl_ra_last_rate=0;
     sc->sc_awdl_peer_wide_channels=0;
     sc->sc_awdl_roc_infra_wide=false;
@@ -11987,7 +11996,6 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_scc_wide_off=false;
     sc->sc_awdl_scc_burst=false;
     sc->sc_awdl_amsdu_off=false;
-    sc->sc_awdl_ra_bss=0;
     sc->sc_awdl_ra_txs_legacy=0;
     sc->sc_awdl_ra_txs_ht=0;
     sc->sc_awdl_amsdu_session_acked=0;
