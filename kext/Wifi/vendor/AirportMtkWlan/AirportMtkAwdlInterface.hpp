@@ -383,6 +383,7 @@ private:
     bool sccExclusive = false, sccRejecting = false;
     // Skywalk TX resume: submitNative refused packets (queue or completion
     // ring full) and Skywalk only retries when told to (requestDequeue).
+    uint64_t amsduGated = 0;   // eligible but refused by awdlAmsduAllowed (rate/off)
     bool skywalkStalled = false;
     uint64_t skywalkStalls = 0, skywalkResumes = 0, skywalkResumeFailed = 0, skywalkKicks = 0;
     uint64_t lastNativeSubmitAt = 0, lastSkywalkKickAt = 0, nativeTxCompleteFailed = 0;

@@ -477,6 +477,7 @@ HAL_AFTER_ABI = r'''
  // SCC (amtk_awdl_scc) modeled off: the legacy ROC path is what these tests cover.
  uint8_t awdlSccHomeChannel() { return 0; }
  void awdlSetSccBurst(bool) {}
+ bool awdlAmsduAllowed(const uint8_t *) { return false; }
  bool awdlIsEnabled() { return on; }
  bool awdlGrantSnapshot(mtkawdl::Reservation &out) { out=grant; return on; }
  bool awdlRocTimingSnapshot(AwdlRocTiming &);
@@ -1319,7 +1320,7 @@ def generate(ex: Extractor) -> str:
     text += POST_TYPES
     # Skywalk requestDequeue is a kernel export with no host model: resume modeled off.
     text += "void AirportMtkAwdlInterface::resumeSkywalk() {}\n"
-    for helper in ["awdlTickUS", "awdlScheduleService", "peerScheduleKnown", "awdlAmsduEnabled",
+    for helper in ["awdlTickUS", "awdlScheduleService", "peerScheduleKnown", "awdlAmsduMode", "awdlAmsduEnabled",
                    "awdlPeerGateMode", "awdlPeerGateSlackUS", "awdlRenewStationOnNoPeer", "amsduZero", "amsduWrite",
                    "awdlQosMode", "awdlTxBaEnabled"]:
         text += ex.function(INTERFACE, helper)

@@ -142,6 +142,8 @@ public:
     uint8_t awdlSccHomeChannel();
     // SCC exclusive on/off from the AWDL interface (raises the TX in-flight cap).
     void awdlSetSccBurst(bool on);
+    // amtk_awdl_amsdu=2: A-MSDU toward this peer allowed now (HT/VHT rung, not off).
+    bool awdlAmsduAllowed(const uint8_t *mac);
     // Power-save handshake with the AP around off-channel ROC: Sleep sends
     // PM=1 before leaving for `channel` (no-op on the AP's channel), Wake
     // sends PM=0 once no off-channel ROC is pending or granted. Idempotent.

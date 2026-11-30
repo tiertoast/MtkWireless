@@ -1263,7 +1263,13 @@ mbuf_t AirportMtkAwdlInterface::makeFrame(const uint8_t *data,size_t length)
     return m;
 }
 
-static bool awdlAmsduEnabled()
+static int awdlAmsduMode();
+static bool awdlAmsduEnabled() { return awdlAmsduMode()>0; }
+// 0 off, 1 the 1.1.3 unconditional path, 2 (default since 2026-11-30) the
+// RTLAirLink-style gated path: QoS TID 0 only, inside an active TX BA whose
+// ADDBA Response allowed A-MSDU, at an HT/VHT rung (hal->awdlAmsduAllowed),
+// and off for the session once the HAL sees A-MSDU MPDUs fail at TX-free.
+static int awdlAmsduMode()
 {
     // 1.0.11 shipped with this on by default and hard-hung the machine; the
     // build in the field without this path (1.0.10) never did. Keep it opt-in
@@ -1281,8 +1287,10 @@ static bool awdlAmsduEnabled()
     // at connection startup), stalling QUIC Initial. Default off (0); opt in
     // with amtk_awdl_amsdu=1.
     static int value=-1;
-    if(value<0 && !PE_parse_boot_argn("amtk_awdl_amsdu",&value,sizeof(value))) value=0;
-    return value>0;
+    if(value<0 && !PE_parse_boot_argn("amtk_awdl_amsdu",&value,sizeof(value))) value=2;
+    if(value<0) value=0;
+    if(value>2) value=2;
+    return value;
 }
 
 // Native submission only enqueues. Wake the existing service timer promptly
@@ -1953,6 +1961,8 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
         state.peers[static_cast<unsigned>(trafficPeerIndex)].channel(now) : 0;
     setProperty("MTKAWDLTrafficPeerChannel",static_cast<uint64_t>(trafficPeerChannel),32);
     setProperty("MTKAWDLAmsduFrames",amsduFrames,64);
+    setProperty("MTKAWDLAmsduMode",static_cast<uint64_t>(awdlAmsduMode()),32);
+    setProperty("MTKAWDLAmsduGated",amsduGated,64);
     setProperty("MTKAWDLAmsduSubframes",amsduSubframes,64);
     setProperty("MTKAWDLAmsduBytes",amsduBytes,64);
     setProperty("MTKAWDLAmsduAllocFailed",amsduAllocFailed,64);
@@ -2955,8 +2965,13 @@ void AirportMtkAwdlInterface::serviceInGate()
             int baIndex=(!unicastMI && !blockAck && !(f[4]&1) && f[0]==0x88 && (f[24]&0xf)==0)
                 ? txBaSlot(f+4,now,false) : -1;
             const bool baActive=baIndex>=0 && txBa[baIndex].state==txBaActive;
-            const bool amsduEligible=!unicastMI && !blockAck && peer>=0 && ready && awdlAmsduEnabled() &&
-                (f[0]==8 || (f[0]==0x88 && (f[24]&0x8f)==0 && baActive && txBa[baIndex].amsdu));
+            const int amsduMode=awdlAmsduMode();
+            const bool amsduBa=f[0]==0x88 && (f[24]&0x8f)==0 && baActive && txBa[baIndex].amsdu;
+            bool amsduEligible=!unicastMI && !blockAck && peer>=0 && ready && amsduMode>0 &&
+                (amsduMode==1 ? (f[0]==8 || amsduBa) : amsduBa);
+            if(amsduEligible && amsduMode==2 && queueCount && !hal->awdlAmsduAllowed(f+4)) {
+                amsduEligible=false; ++amsduGated;
+            }
             if(amsduEligible) {
                 mbuf_t aggregate=buildAmsdu(m,channel,now,amsduCount);
                 if(aggregate) {

@@ -334,6 +334,7 @@ struct mwx_txwi {
 	uint64_t			mt_join_attempt;
     // MtkWireless: submitting-object-owned diagnostic identity, not TX policy.
     mtkawdl::HalTxTrace::Token mt_awdl_tx;
+    bool mt_awdl_amsdu;   // MtkWireless: AWDL unicast A-MSDU, counted at TX-free
 };
 static_assert(MWX_TXWI_MAX<=mtkawdl::HalTxTrace::tokenCapacity,"AWDL TX trace token bound");
 
@@ -643,6 +644,12 @@ struct mwx_softc {
     // unicast may keep more TXWIs in flight than amtk_awdl_hw_inflight.
     bool sc_awdl_scc_burst;
     uint64_t sc_awdl_scc_burst_tx, sc_awdl_scc_burst_backpressure;
+    // MtkWireless (A-MSDU, amtk_awdl_amsdu=2): TX-free outcome of AWDL A-MSDU
+    // MPDUs. None ACKed after 6 failures (RTLAirLink's rule) or a later
+    // failure rate above 25% turns A-MSDU off for the AWDL session.
+    bool sc_awdl_amsdu_off;
+    uint64_t sc_awdl_amsdu_acked, sc_awdl_amsdu_failed, sc_awdl_amsdu_offs;
+    uint64_t sc_awdl_amsdu_session_acked, sc_awdl_amsdu_session_failed;
     uint32_t sc_awdl_filter;
     IOLock *sc_awdl_lock;
     uint32_t sc_awdl_epoch;
@@ -2437,6 +2444,10 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 		m_freem(m);
 		return ENOBUFS;
 	}
+	/* MtkWireless: QoS data with the A-MSDU-present bit to an AWDL peer. */
+	mt->mt_awdl_amsdu = (ni == &sc->sc_awdl_peers[0].ni || ni == &sc->sc_awdl_peers[1].ni ||
+	    ni == &sc->sc_awdl_peers[2].ni) && mbuf_len(m) >= 26 &&
+	    mtod(m, const uint8_t *)[0] == 0x88 && (mtod(m, const uint8_t *)[24] & 0x80);
 	/* XXX DMA memory access without BUS_DMASYNC_PREWRITE */
 	txp = mt->mt_desc;
 	/*
@@ -3727,6 +3738,7 @@ mwx_txwi_put_locked(struct mwx_softc *sc, struct mwx_txwi *mt)
 
 	memset(mt->mt_desc, 0, sizeof(*mt->mt_desc));
 	mt->mt_busy = 0;
+	mt->mt_awdl_amsdu = false;
 	mt->mt_join_kind = MTK_JOIN_TX_NONE;
 	mt->mt_join_attempt = 0;
 	mt->mt_eapol = 0;
@@ -8194,11 +8206,13 @@ static bool mwx_awdl_ra_enabled()
 // MtkWireless: QoS A-MSDU inside AWDL TX BA (opt-in via amtk_awdl_amsdu=1).
 // Disabled by default after 2026-11-25 hardware runs (ug4wr08p/ec717y5h) showed
 // iPhone dropping A-MSDU payloads on QUIC Initial.
+// 2026-11-30: default 2 = gated A-MSDU (see awdlAmsduAllowed and the
+// interface's awdlAmsduMode); 1 = the old unconditional path; 0 = off.
 static bool mwx_awdl_amsdu_enabled()
 {
     static int value = -1;
     if (value < 0 && !PE_parse_boot_argn("amtk_awdl_amsdu", &value, sizeof(value)))
-        value = 0;
+        value = 2;
     return value > 0;
 }
 
@@ -8643,6 +8657,15 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 			continue;
         }
         mwx_awdl_tx_trace_complete(sc,mt,freed);
+        if (mt->mt_awdl_amsdu) {
+            if (freed.status) { ++sc->sc_awdl_amsdu_failed; ++sc->sc_awdl_amsdu_session_failed; }
+            else { ++sc->sc_awdl_amsdu_acked; ++sc->sc_awdl_amsdu_session_acked; }
+            const uint64_t ok = sc->sc_awdl_amsdu_session_acked, bad = sc->sc_awdl_amsdu_session_failed;
+            if (!sc->sc_awdl_amsdu_off && ((!ok && bad >= 6) || (bad >= 16 && bad * 3 > ok))) {
+                sc->sc_awdl_amsdu_off = true; ++sc->sc_awdl_amsdu_offs;
+                MWX_DEV_LOG(sc, "AWDL A-MSDU off: %llu acked, %llu failed\n", ok, bad);
+            }
+        }
 		mtk_join_tx_complete(&sc->sc_ic.ic_join_diag, mt->mt_join_attempt,
 		    mt->mt_join_kind, freed.status, freed.count, freed.raw);
 		if (mt->mt_eapol) {
@@ -11527,6 +11550,26 @@ uint8_t MtkMwx::awdlSccChannel()
     return channel;
 }
 
+// MtkWireless (amtk_awdl_amsdu=2): A-MSDU toward `mac` only while not turned
+// off this session and the per-peer TX rung is HT/VHT. On 2026-11-25 iPhone
+// dropped every A-MSDU sent at legacy OFDM rates (QUIC Initial stalled).
+bool MtkMwx::awdlAmsduAllowed(const uint8_t *mac)
+{
+    if(!com || !com->sc_awdl_lock || !mac) return false;
+    IOLockLock(com->sc_awdl_lock);
+    bool allowed=false;
+    if(!com->sc_awdl_amsdu_off && !com->sc_awdl_tx_status.band2g) {
+        for(unsigned i=0;i<3;++i) {
+            if(!com->sc_awdl_peer_used[i] || memcmp(com->sc_awdl_peers[i].ni.ni_macaddr,mac,6)) continue;
+            const uint16_t rate=com->sc_awdl_tx_status.rate(((mwx_node *)&com->sc_awdl_peers[i].ni)->wcid);
+            allowed=((rate&MT_TX_RATE_MODE_MASK)>>MT_TX_RATE_MODE_SHIFT)>=MT_PHY_TYPE_HT;
+            break;
+        }
+    }
+    IOLockUnlock(com->sc_awdl_lock);
+    return allowed;
+}
+
 void MtkMwx::awdlSetSccBurst(bool on)
 {
     if(!com || !com->sc_awdl_lock) return;
@@ -11865,6 +11908,9 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_scc_probe_tx=0;
     sc->sc_awdl_scc_wide_off=false;
     sc->sc_awdl_scc_burst=false;
+    sc->sc_awdl_amsdu_off=false;
+    sc->sc_awdl_amsdu_session_acked=0;
+    sc->sc_awdl_amsdu_session_failed=0;
     sc->sc_awdl_scc_wide_session_acked=0;
     sc->sc_awdl_scc_wide_session_failed=0;
     sc->sc_awdl_native_session=mwx_awdl_native_new_session();
@@ -12298,6 +12344,10 @@ void MtkMwx::awdlPublishDiagnostics()
         mwxController()->setProperty("MTKAWDLSCCWideWindows",sccWideWindows,64);
         mwxController()->setProperty("MTKAWDLSCCWideRx",mwx_awdl_scc_wide_rx_enabled());
         mwxController()->setProperty("MTKAWDLSCCBurst",com->sc_awdl_scc_burst);
+        mwxController()->setProperty("MTKAWDLAmsduOff",com->sc_awdl_amsdu_off);
+        mwxController()->setProperty("MTKAWDLAmsduAcked",com->sc_awdl_amsdu_acked,64);
+        mwxController()->setProperty("MTKAWDLAmsduFailed",com->sc_awdl_amsdu_failed,64);
+        mwxController()->setProperty("MTKAWDLAmsduOffs",com->sc_awdl_amsdu_offs,64);
         mwxController()->setProperty("MTKAWDLSCCInflightLimit",static_cast<uint64_t>(mwx_awdl_scc_inflight()),32);
         mwxController()->setProperty("MTKAWDLSCCBurstTx",com->sc_awdl_scc_burst_tx,64);
         mwxController()->setProperty("MTKAWDLSCCBurstBackpressure",com->sc_awdl_scc_burst_backpressure,64);
