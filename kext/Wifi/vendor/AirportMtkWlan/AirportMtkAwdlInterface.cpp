@@ -2134,6 +2134,7 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLSCCPeerGood",static_cast<uint64_t>(sccPeerGood),32);
     setProperty("MTKAWDLSCCPeerBad",static_cast<uint64_t>(sccPeerBad),32);
     setProperty("MTKAWDLSCCPeerBestSlots",static_cast<uint64_t>(sccPeerBestSlots),32);
+    setProperty("MTKAWDLSCCPeerIdle",static_cast<uint64_t>(sccPeerIdle),32);
     setProperty("MTKAWDLHostRole",static_cast<uint64_t>(state.syncRole),32);
     unsigned peers=0;
     for(unsigned i=0;i<mtkawdl::maxPeers;++i) if(state.peers[i].used) ++peers;
@@ -3852,17 +3853,30 @@ void AirportMtkAwdlInterface::applySequence(uint64_t now)
 // `channel` in at least 8 of the next 32 AWs (25%), else we would starve it.
 bool AirportMtkAwdlInterface::sccPeersOnChannel(uint8_t channel, uint64_t now)
 {
-    unsigned good=0, bad=0, best=0;
+    unsigned good=0, bad=0, best=0, idle=0;
     for(unsigned i=0;i<mtkawdl::maxPeers;++i) {
         const mtkawdl::Peer &p=state.peers[i];
-        if(!p.used || dataPeers.find(p.mac,now)<0 || !peerScheduleKnown(p,now)) continue;
+        const int member=p.used ? dataPeers.find(p.mac,now) : -1;
+        if(member<0 || !peerScheduleKnown(p,now)) continue;
+        // MtkWireless: only peers in an actual transfer decide. airportd's
+        // cached/traffic-registered peers stay "live" while idle; on
+        // 2026-11-30 one such peer (<8 slots on 44) vetoed exclusive in 24 of
+        // 25 s of a 50 MB send. Active = data received in the last 2 s, or
+        // unicast queued to it.
+        const auto &entry=dataPeers.entries[member];
+        bool active=entry.seen && now>=entry.seen && now-entry.seen<2000000;
+        for(unsigned q=0;!active && q<queueCount;++q) {
+            const auto *frame=static_cast<const uint8_t *>(mbuf_data(queue[(queueHead+q)%kDataQueueSize]));
+            if((frame[0]&0x0c)==0x08 && !memcmp(frame+4,p.mac,6)) active=true;
+        }
+        if(!active) { ++idle; continue; }
         unsigned slots=0;
         for(unsigned k=0;k<32;++k)
             if(p.channel(now+uint64_t(k)*16384)==channel) ++slots;
         if(slots>best) best=slots;
         if(slots>=8) ++good; else ++bad;
     }
-    sccPeerGood=good; sccPeerBad=bad; sccPeerBestSlots=best;
+    sccPeerGood=good; sccPeerBad=bad; sccPeerBestSlots=best; sccPeerIdle=idle;
     return good && !bad;
 }
 // awdld keeps its idle sequence (2 of 16 EAWs on the data channel) during
