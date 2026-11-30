@@ -666,6 +666,20 @@ struct mwx_softc {
     // A|AN|AC). 1 = accepted, 2 = refused -> original P2P BSS and RA off.
     uint8_t sc_awdl_ra_bss;
     uint64_t sc_awdl_ra_txs_legacy, sc_awdl_ra_txs_ht, sc_awdl_ra_offs;
+    // MtkWireless (firmware RA width, amtk_awdl_ra_bw): AWDL BSS RLM on the
+    // SCC channel, sent before the peer STA_REC so firmware RA knows the
+    // band, width and streams. rlm_channel 0 = not sent this session.
+    uint8_t sc_awdl_rlm_channel, sc_awdl_rlm_bw, sc_awdl_rlm_center;
+    int sc_awdl_rlm_status;
+    uint64_t sc_awdl_rlm_sent, sc_awdl_rlm_failed;
+    // 80 MHz RA data never ACKed (16 failed, 0 acked): fixed 20 MHz ladder
+    // for the rest of the session.
+    bool sc_awdl_ra80_off;
+    uint64_t sc_awdl_ra80_acked, sc_awdl_ra80_failed, sc_awdl_ra80_offs;
+    uint64_t sc_awdl_ra80_session_acked, sc_awdl_ra80_session_failed;
+    // RA TXS of TX-BA data, same layout as sc_awdl_rx_phy: mode
+    // CCK/OFDM/HT/VHT/other, bandwidth 20/40/80/160, NSS 1/2, MCS 0-15.
+    uint64_t sc_awdl_ra_txs_phy[27];
 
     uint64_t sc_awdl_amsdu_session_acked, sc_awdl_amsdu_session_failed;
     uint32_t sc_awdl_filter;
@@ -6391,6 +6405,31 @@ mt7921_mac_add_txs(struct mwx_softc *sc, const uint32_t *txs_data)
 		    (sc->sc_awdl_peers[wcid-MWX_WTBL_STA].flags & mwx_node::kAwdlTxBa)) {
 			if (((status>>6)&0xf) >= MT_PHY_TYPE_HT) ++sc->sc_awdl_ra_txs_ht;
 			else ++sc->sc_awdl_ra_txs_legacy;
+			// MtkWireless (diagnostics): rate firmware RA picked. HT carries
+			// the stream count in the index (MCS 8-15 = 2SS).
+			{
+				const unsigned mode=(status>>6)&0xf, idx=status&0x3f, bw=(status>>29)&3;
+				const unsigned nss=(mode==MT_PHY_TYPE_HT || mode==MT_PHY_TYPE_HT_GF) ?
+				    (idx>=8 ? 1 : 0) : ((status>>10)&0x7);
+				++sc->sc_awdl_ra_txs_phy[mode==MT_PHY_TYPE_CCK ? 0 : mode==MT_PHY_TYPE_OFDM ? 1 :
+				    (mode==MT_PHY_TYPE_HT || mode==MT_PHY_TYPE_HT_GF) ? 2 : mode==MT_PHY_TYPE_VHT ? 3 : 4];
+				++sc->sc_awdl_ra_txs_phy[5+bw];
+				++sc->sc_awdl_ra_txs_phy[9+(nss ? 1 : 0)];
+				++sc->sc_awdl_ra_txs_phy[11+(idx&0xf)];
+				// 80 MHz RA: if none is ever ACKed, use the fixed 20 MHz
+				// ladder for the rest of the session (as the VHT80 ladder).
+				if (bw==2) {
+					if (status & 0x00070000) { ++sc->sc_awdl_ra80_failed; ++sc->sc_awdl_ra80_session_failed; }
+					else { ++sc->sc_awdl_ra80_acked; ++sc->sc_awdl_ra80_session_acked; }
+					if (!sc->sc_awdl_ra80_off && !sc->sc_awdl_ra80_session_acked &&
+					    sc->sc_awdl_ra80_session_failed>=16) {
+						sc->sc_awdl_ra80_off=true; ++sc->sc_awdl_ra80_offs;
+						sc->sc_awdl_ra_off=true;
+						MWX_DEV_LOG(sc,"AWDL RA 80 MHz never ACKed (%llu failed); fixed ladder\n",
+						    sc->sc_awdl_ra80_session_failed);
+					}
+				}
+			}
 			if (!sc->sc_awdl_ra_txs_ht && sc->sc_awdl_ra_txs_legacy >= 128) {
 				sc->sc_awdl_ra_off = true; ++sc->sc_awdl_ra_offs;
 				MWX_DEV_LOG(sc, "AWDL firmware RA legacy-only (%llu TXS); fixed ladder\n",
@@ -11516,11 +11555,19 @@ static unsigned mwx_awdl_scc_inflight()
 // at that width and center, so nothing is retuned (the 80 MHz ROC that fails
 // on MT7922, see mwx_awdl_phy, is never requested). amtk_awdl_phy=0 or
 // amtk_awdl_ht=0 keep 20 MHz.
+static uint8_t mwx_awdl_ap_center80(mwx_softc *sc,uint8_t channel);
 static uint8_t mwx_awdl_scc_center80(mwx_softc *sc,uint8_t channel)
 {
     if(!mwx_awdl_scc_enabled() || !mwx_awdl_scc_wide_enabled() || mwx_awdl_phy()<1 ||
        sc->sc_awdl_scc_off || sc->sc_awdl_scc_wide_off || sc->sc_awdl_tx_status.ofdmOnly)
         return 0;
+    return mwx_awdl_ap_center80(sc,channel);
+}
+
+// Center of the AP's own non-DFS VHT80 block containing `channel` (the AP's
+// primary), else 0. The radio is already tuned there for the BSS.
+static uint8_t mwx_awdl_ap_center80(mwx_softc *sc,uint8_t channel)
+{
     if(!channel || mwx_awdl_infra_channel(sc)!=channel || !mwx_awdl_channel_allowed(sc,channel))
         return 0;
     uint8_t first;
@@ -11534,6 +11581,84 @@ static uint8_t mwx_awdl_scc_center80(mwx_softc *sc,uint8_t channel)
     const uint8_t center=first+6;
     if(sc->sc_bss_bw!=CMD_CBW_80MHZ || sc->sc_bss_center!=center) return 0;
     return center;
+}
+
+// Firmware RA width (boot-arg amtk_awdl_ra_bw): 80 = AWDL BSS RLM and peer
+// at 80 MHz on the SCC channel when the AP runs VHT80 on a non-DFS block
+// (20 MHz otherwise), 20 = RLM at 20 MHz only, 0 = no RLM (RA2 build).
+// 2026-11-30 RA2 hardware: without any AWDL BSS RLM, RA stayed on HT MCS7
+// 1SS (17 of 18 TXS samples) while the iPhone sent us HE80 2SS MCS11.
+#ifndef MWX_AWDL_RA_BW_DEFAULT
+#define MWX_AWDL_RA_BW_DEFAULT 80
+#endif
+static int mwx_awdl_ra_bw()
+{
+    static int value=-1;
+    if(value<0) {
+        int parsed=MWX_AWDL_RA_BW_DEFAULT;
+        PE_parse_boot_argn("amtk_awdl_ra_bw",&parsed,sizeof(parsed));
+        value=parsed>=80 ? 80 : parsed>=20 ? 20 : 0;
+    }
+    return value;
+}
+
+// Channel for the AWDL BSS RLM (the SCC channel, AP primary on 5 GHz), or 0.
+static uint8_t mwx_awdl_ra_rlm_channel(mwx_softc *sc,uint8_t *bw,uint8_t *center)
+{
+    *bw=CMD_CBW_20MHZ; *center=0;
+    if(!mwx_awdl_ra_bw() || !mwx_awdl_scc_enabled() || sc->sc_awdl_scc_off) return 0;
+    const uint8_t infra=mwx_awdl_infra_channel(sc);
+    if(!infra || infra==0xff || infra<36 || !mwx_awdl_channel_allowed(sc,infra)) return 0;
+    *center=infra;
+    if(mwx_awdl_ra_bw()>=80 && !sc->sc_awdl_ra80_off && mwx_awdl_phy()>=1 &&
+       !sc->sc_awdl_tx_status.ofdmOnly) {
+        const uint8_t c80=mwx_awdl_ap_center80(sc,infra);
+        if(c80) { *bw=CMD_CBW_80MHZ; *center=c80; }
+    }
+    return infra;
+}
+
+// UNI_BSS_INFO_RLM for the AWDL BSS (Arxusion's makeRlmRequest layout).
+static int mwx_awdl_send_rlm(mwx_softc *sc,uint8_t chan,uint8_t bw,uint8_t center,uint32_t epoch)
+{
+    struct {
+        uint8_t bss_idx,pad[3];
+        struct {
+            uint16_t tag,len;
+            uint8_t control_channel,center_chan,center_chan2,bw;
+            uint8_t tx_streams,rx_streams,short_st,ht_op_info;
+            uint8_t sco,band,pad[2];
+        } __packed rlm;
+    } __packed req={};
+    req.bss_idx=sc->sc_awdl_vif.idx;
+    req.rlm.tag=htole16(UNI_BSS_INFO_RLM);
+    req.rlm.len=htole16(sizeof(req.rlm));
+    req.rlm.control_channel=chan;
+    req.rlm.center_chan=center ? center : chan;
+    req.rlm.bw=bw;
+    if(bw!=CMD_CBW_20MHZ) {
+        const int delta=int(chan)-int(req.rlm.center_chan);
+        const bool above=bw==CMD_CBW_40MHZ ? delta<0 : (delta==-6 || delta==2);
+        req.rlm.sco=above ? 1 : 3;
+        req.rlm.ht_op_info=4;
+    }
+    req.rlm.tx_streams=sc->sc_capa.num_streams;
+    req.rlm.rx_streams=sc->sc_capa.antenna_mask;
+    req.rlm.short_st=1;
+    req.rlm.band=chan<=14 ? 0 : 1;
+    int rv=mwx_send_assoc_status(sc,MCU_UNI_CMD_BSS_INFO_UPDATE,&req,sizeof(req));
+    if(!mwx_awdl_current(sc,epoch)) return ECANCELED;
+    IOLockLock(sc->sc_awdl_lock);
+    sc->sc_awdl_rlm_status=rv;
+    if(rv) { ++sc->sc_awdl_rlm_failed; sc->sc_awdl_rlm_channel=0; }
+    else {
+        ++sc->sc_awdl_rlm_sent;
+        sc->sc_awdl_rlm_channel=chan; sc->sc_awdl_rlm_bw=bw; sc->sc_awdl_rlm_center=req.rlm.center_chan;
+    }
+    IOLockUnlock(sc->sc_awdl_lock);
+    MWX_DEV_LOG(sc,"AWDL BSS RLM ch=%u center=%u bw=%u nss=%u rv=%d\n",
+        chan,req.rlm.center_chan,bw,req.rlm.tx_streams,rv);
+    return rv;
 }
 
 // Caller holds sc_awdl_lock. Returns the SCC channel, or 0 when the radio
@@ -11998,6 +12123,12 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_amsdu_off=false;
     sc->sc_awdl_ra_txs_legacy=0;
     sc->sc_awdl_ra_txs_ht=0;
+    sc->sc_awdl_rlm_channel=0;
+    sc->sc_awdl_rlm_bw=0;
+    sc->sc_awdl_rlm_center=0;
+    sc->sc_awdl_ra80_off=false;
+    sc->sc_awdl_ra80_session_acked=0;
+    sc->sc_awdl_ra80_session_failed=0;
     sc->sc_awdl_amsdu_session_acked=0;
     sc->sc_awdl_amsdu_session_failed=0;
     sc->sc_awdl_scc_wide_session_acked=0;
@@ -12535,6 +12666,19 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLRATxsHT",com->sc_awdl_ra_txs_ht,64);
     mwxController()->setProperty("MTKAWDLRATxsLegacy",com->sc_awdl_ra_txs_legacy,64);
     mwxController()->setProperty("MTKAWDLRAOffs",com->sc_awdl_ra_offs,64);
+    mwxController()->setProperty("MTKAWDLRABwSetting",static_cast<uint64_t>(mwx_awdl_ra_bw()),32);
+    mwxController()->setProperty("MTKAWDLRLMChannel",static_cast<uint64_t>(com->sc_awdl_rlm_channel),32);
+    mwxController()->setProperty("MTKAWDLRLMCenter",static_cast<uint64_t>(com->sc_awdl_rlm_center),32);
+    mwxController()->setProperty("MTKAWDLRLMBw",static_cast<uint64_t>(com->sc_awdl_rlm_channel ?
+        (com->sc_awdl_rlm_bw==CMD_CBW_80MHZ ? 80 : com->sc_awdl_rlm_bw==CMD_CBW_40MHZ ? 40 : 20) : 0),32);
+    mwxController()->setProperty("MTKAWDLRLMStatus",static_cast<uint64_t>(static_cast<uint32_t>(com->sc_awdl_rlm_status)),32);
+    mwxController()->setProperty("MTKAWDLRLMSent",com->sc_awdl_rlm_sent,64);
+    mwxController()->setProperty("MTKAWDLRLMFailed",com->sc_awdl_rlm_failed,64);
+    mwxController()->setProperty("MTKAWDLRA80Off",com->sc_awdl_ra80_off);
+    mwxController()->setProperty("MTKAWDLRA80Acked",com->sc_awdl_ra80_acked,64);
+    mwxController()->setProperty("MTKAWDLRA80Failed",com->sc_awdl_ra80_failed,64);
+    mwxController()->setProperty("MTKAWDLRA80Offs",com->sc_awdl_ra80_offs,64);
+    mwxController()->setProperty("MTKAWDLRATxsPhyHist",com->sc_awdl_ra_txs_phy,sizeof(com->sc_awdl_ra_txs_phy));
     const auto &tx=com->sc_awdl_tx_status;
     mwxController()->setProperty("MTKAWDLTXDataAcked",tx.dataAcked,64);
     mwxController()->setProperty("MTKAWDLTXDataFailed",tx.dataFailed,64);
@@ -12902,6 +13046,29 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
         if(!operation.valid()) return kIOReturnAborted;
         if(rv) return kIOReturnIOError;
     }
+    // MtkWireless (firmware RA width): program the AWDL BSS RLM for the SCC
+    // channel before the peer record, as Arxusion does per peer (BSS, RLM,
+    // STA). A refused 80 MHz RLM retries at 20 MHz; a refused RLM leaves the
+    // RA2 behaviour (no RLM, peer at 20 MHz).
+    uint8_t peerBw=CMD_CBW_20MHZ;
+    if(add && mwx_awdl_txba_enabled() && mwx_awdl_ra_enabled() && !com->sc_awdl_ra_off) {
+        uint8_t wantBw=CMD_CBW_20MHZ, center=0;
+        const uint8_t chan=mwx_awdl_ra_rlm_channel(com,&wantBw,&center);
+        if(chan && (com->sc_awdl_rlm_channel!=chan || com->sc_awdl_rlm_bw!=wantBw ||
+                    com->sc_awdl_rlm_center!=center)) {
+            int rlmRv=mwx_awdl_send_rlm(com,chan,wantBw,center,operation.epoch);
+            if(!operation.valid()) return kIOReturnAborted;
+            if(rlmRv && wantBw==CMD_CBW_80MHZ) {
+                IOLockLock(com->sc_awdl_lock);
+                com->sc_awdl_ra80_off=true; ++com->sc_awdl_ra80_offs;
+                IOLockUnlock(com->sc_awdl_lock);
+                rlmRv=mwx_awdl_send_rlm(com,chan,CMD_CBW_20MHZ,chan,operation.epoch);
+                if(!operation.valid()) return kIOReturnAborted;
+            }
+        }
+        if(chan && com->sc_awdl_rlm_channel==chan) peerBw=com->sc_awdl_rlm_bw;
+    }
+    const bool peerWide=peerBw==CMD_CBW_80MHZ;
     auto buildPeerUpdate=[&](bool includeRa) -> mbuf_t {
         mbuf_t msg=mwx_alloc_sta_req_tlv(sizeof(sta_req_hdr));
         if(!msg) return NULL;
@@ -12925,19 +13092,26 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
             uint16_t htCap=IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT;
             if(ldpc) htCap|=IEEE80211_HTCAP_LDPC;
             if(sgi) htCap|=IEEE80211_HTCAP_SGI20;
+            // 80 MHz peer (Arxusion): 20/40 capable, SGI40.
+            if(vht && peerWide) {
+                htCap|=IEEE80211_HTCAP_CBW20_40;
+                if(sgi) htCap|=IEEE80211_HTCAP_SGI40;
+            }
             auto sht=(sta_rec_ht *)mwx_append_tlv(msg,&count,STA_REC_HT,sizeof(sta_rec_ht));
             sht->ht_cap=htole16(htCap);
             if(vht) {
                 uint32_t vhtCap=IEEE80211_VHTCAP_MAX_MPDU_LENGTH_3895 |
                     (7U << IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT);
                 if(ldpc) vhtCap|=IEEE80211_VHTCAP_RXLDPC;
+                if(peerWide && sgi) vhtCap|=IEEE80211_VHTCAP_SHORT_GI_80;
                 auto svht=(sta_rec_vht *)mwx_append_tlv(msg,&count,STA_REC_VHT,sizeof(sta_rec_vht));
                 svht->vht_cap=htole32(vhtCap);
                 // 2 streams MCS 0..8 (code 1): VHT20 MCS 9 is not valid for
                 // 1-2 streams, and RA would otherwise try it (Arxusion: 0xfff5
                 // below 80 MHz). The fixed ladder never asks for VHT20 MCS 9.
-                svht->vht_rx_mcs_map=htole16(0xfff5);
-                svht->vht_tx_mcs_map=htole16(0xfff5);
+                // At 80 MHz MCS 9 is valid for 2 streams: 0-9 (Arxusion 0xfffa).
+                svht->vht_rx_mcs_map=htole16(peerWide ? 0xfffa : 0xfff5);
+                svht->vht_tx_mcs_map=htole16(peerWide ? 0xfffa : 0xfff5);
             }
             auto phy=(sta_rec_phy *)mwx_append_tlv(msg,&count,STA_REC_PHY,sizeof(sta_rec_phy));
             phy->basic_rate=htole16(0x0150);
@@ -12952,7 +13126,7 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
             ra->rx_mcs_bitmask[1]=0xff;
             auto st=(sta_rec_state *)mwx_append_tlv(msg,&count,STA_REC_STATE,sizeof(sta_rec_state));
             st->state=2; // MT76_STA_INFO_STATE_ASSOC
-            if(vht) st->vht_opmode=CMD_CBW_20MHZ | ((2 - 1) << 4);
+            if(vht) st->vht_opmode=(peerWide ? CMD_CBW_80MHZ : CMD_CBW_20MHZ) | ((2 - 1) << 4);
         }
         auto wtbl=(sta_rec_wtbl *)mwx_append_tlv(msg,&count,STA_REC_WTBL,sizeof(sta_rec_wtbl));
         wtbl->wlan_idx_lo=wcid; wtbl->operation=WTBL_RESET_AND_SET;
