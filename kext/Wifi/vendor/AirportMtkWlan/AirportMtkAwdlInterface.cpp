@@ -61,6 +61,18 @@ IOReturn AirportMtkAwdlInterface::programDataPeer(const uint8_t *address,bool va
     // the station. Do not allocate/commit canonical candidates in that gap.
     uint8_t peer[6]; memcpy(peer,address,6);
     ++dataRxPeerProgramming;
+    // MtkWireless (RA80): pass the peer's own VHT80 advertisement first, so
+    // the HAL builds an 80 MHz record only for peers that announce it.
+    if(value && hal) {
+        const uint64_t now=awdlNow();
+        const NativePeerSample *latest=nullptr;
+        for(const auto &sample:nativePeerSamples) {
+            if(sample.valid && now>=sample.received && now-sample.received<mtkawdl::peerLifetimeUs &&
+               !memcmp(sample.peer,peer,6) && (!latest || sample.received>=latest->received))
+                latest=&sample;
+        }
+        hal->awdlNotePeerWide(peer,latest ? latest->wideChannels : 0,latest!=nullptr);
+    }
     IOReturn status=hal ? hal->awdlPeer(peer,value) : kIOReturnNotReady;
     invalidateDataRxAdmission(); --dataRxPeerProgramming;
     return status;

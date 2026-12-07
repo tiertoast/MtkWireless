@@ -677,6 +677,11 @@ struct mwx_softc {
     bool sc_awdl_ra80_off;
     uint64_t sc_awdl_ra80_acked, sc_awdl_ra80_failed, sc_awdl_ra80_offs;
     uint64_t sc_awdl_ra80_session_acked, sc_awdl_ra80_session_failed;
+    // Per-peer VHT80 advertisement hints (awdlNotePeerWide), small LRU.
+    uint8_t sc_awdl_wide_hint_mac[4][6], sc_awdl_wide_hint_ch[4];
+    bool sc_awdl_wide_hint_known[4];
+    uint8_t sc_awdl_wide_hint_next;
+    uint64_t sc_awdl_peer_add_wide, sc_awdl_peer_add_narrow, sc_awdl_peer_add_unknown;
     // RA TXS of TX-BA data, same layout as sc_awdl_rx_phy: mode
     // CCK/OFDM/HT/VHT/other, bandwidth 20/40/80/160, NSS 1/2, MCS 0-15.
     uint64_t sc_awdl_ra_txs_phy[27];
@@ -11778,6 +11783,31 @@ bool MtkMwx::awdlAmsduAllowed(const uint8_t *mac)
     return allowed;
 }
 
+void MtkMwx::awdlNotePeerWide(const uint8_t *mac,uint8_t channels,bool known)
+{
+    if(!com || !com->sc_awdl_lock || !mac) return;
+    IOLockLock(com->sc_awdl_lock);
+    int slot=-1;
+    for(unsigned i=0;i<4;++i) if(!memcmp(com->sc_awdl_wide_hint_mac[i],mac,6)) { slot=i; break; }
+    if(slot<0) { slot=com->sc_awdl_wide_hint_next; com->sc_awdl_wide_hint_next=(slot+1)&3; }
+    memcpy(com->sc_awdl_wide_hint_mac[slot],mac,6);
+    com->sc_awdl_wide_hint_ch[slot]=channels;
+    com->sc_awdl_wide_hint_known[slot]=known;
+    IOLockUnlock(com->sc_awdl_lock);
+}
+
+// 1 = peer announces VHT80 on `channel`, 0 = it announces none there,
+// -1 = no advertisement seen for this peer. Caller holds sc_awdl_lock.
+static int mwx_awdl_peer_wide_hint_locked(mwx_softc *sc,const uint8_t *mac,uint8_t channel)
+{
+    for(unsigned i=0;i<4;++i) {
+        if(memcmp(sc->sc_awdl_wide_hint_mac[i],mac,6)) continue;
+        if(!sc->sc_awdl_wide_hint_known[i]) return -1;
+        return (sc->sc_awdl_wide_hint_ch[i] & mwx_awdl_vht80_bit(channel)) ? 1 : 0;
+    }
+    return -1;
+}
+
 void MtkMwx::awdlSetSccBurst(bool on)
 {
     if(!com || !com->sc_awdl_lock) return;
@@ -12127,6 +12157,10 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     sc->sc_awdl_rlm_bw=0;
     sc->sc_awdl_rlm_center=0;
     sc->sc_awdl_ra80_off=false;
+    memset(sc->sc_awdl_wide_hint_mac,0,sizeof(sc->sc_awdl_wide_hint_mac));
+    memset(sc->sc_awdl_wide_hint_ch,0,sizeof(sc->sc_awdl_wide_hint_ch));
+    memset(sc->sc_awdl_wide_hint_known,0,sizeof(sc->sc_awdl_wide_hint_known));
+    sc->sc_awdl_wide_hint_next=0;
     sc->sc_awdl_ra80_session_acked=0;
     sc->sc_awdl_ra80_session_failed=0;
     sc->sc_awdl_amsdu_session_acked=0;
@@ -12678,6 +12712,9 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLRA80Acked",com->sc_awdl_ra80_acked,64);
     mwxController()->setProperty("MTKAWDLRA80Failed",com->sc_awdl_ra80_failed,64);
     mwxController()->setProperty("MTKAWDLRA80Offs",com->sc_awdl_ra80_offs,64);
+    mwxController()->setProperty("MTKAWDLPeerAddWide",com->sc_awdl_peer_add_wide,64);
+    mwxController()->setProperty("MTKAWDLPeerAddNarrow",com->sc_awdl_peer_add_narrow,64);
+    mwxController()->setProperty("MTKAWDLPeerAddUnknown",com->sc_awdl_peer_add_unknown,64);
     mwxController()->setProperty("MTKAWDLRATxsPhyHist",com->sc_awdl_ra_txs_phy,sizeof(com->sc_awdl_ra_txs_phy));
     const auto &tx=com->sc_awdl_tx_status;
     mwxController()->setProperty("MTKAWDLTXDataAcked",tx.dataAcked,64);
@@ -13054,6 +13091,27 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
     if(add && mwx_awdl_txba_enabled() && mwx_awdl_ra_enabled() && !com->sc_awdl_ra_off) {
         uint8_t wantBw=CMD_CBW_20MHZ, center=0;
         const uint8_t chan=mwx_awdl_ra_rlm_channel(com,&wantBw,&center);
+        // 2026-12-07 RA80 hardware: an iPhone 7 that announces no VHT80
+        // (MTKAWDLSCCPeerWideRaw 0) got an 80 MHz record and every AirDrop
+        // was refused, while the iPhone 17 Pro (announces 0x04 = ch 44) ran
+        // 38 MB/s. 80 MHz only for a peer whose own frames announce VHT80 on
+        // this channel; the BSS stays 80 MHz if an earlier peer set it.
+        int hint=-1;
+        if(chan) {
+            IOLockLock(com->sc_awdl_lock);
+            hint=mwx_awdl_peer_wide_hint_locked(com,address,chan);
+            if(hint>0) ++com->sc_awdl_peer_add_wide;
+            else if(hint==0) ++com->sc_awdl_peer_add_narrow;
+            else ++com->sc_awdl_peer_add_unknown;
+            IOLockUnlock(com->sc_awdl_lock);
+        }
+        if(wantBw==CMD_CBW_80MHZ && hint<=0) {
+            if(com->sc_awdl_rlm_channel==chan && com->sc_awdl_rlm_bw==CMD_CBW_80MHZ) {
+                wantBw=CMD_CBW_80MHZ;   // keep the BSS as it is for wide peers
+            } else {
+                wantBw=CMD_CBW_20MHZ; center=chan;
+            }
+        }
         if(chan && (com->sc_awdl_rlm_channel!=chan || com->sc_awdl_rlm_bw!=wantBw ||
                     com->sc_awdl_rlm_center!=center)) {
             int rlmRv=mwx_awdl_send_rlm(com,chan,wantBw,center,operation.epoch);
@@ -13067,6 +13125,7 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
             }
         }
         if(chan && com->sc_awdl_rlm_channel==chan) peerBw=com->sc_awdl_rlm_bw;
+        if(peerBw==CMD_CBW_80MHZ && hint<=0) peerBw=CMD_CBW_20MHZ;
     }
     const bool peerWide=peerBw==CMD_CBW_80MHZ;
     auto buildPeerUpdate=[&](bool includeRa) -> mbuf_t {

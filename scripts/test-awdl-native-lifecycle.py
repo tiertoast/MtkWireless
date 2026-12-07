@@ -478,6 +478,7 @@ HAL_AFTER_ABI = r'''
  uint8_t awdlSccHomeChannel() { return 0; }
  void awdlSetSccBurst(bool) {}
  bool awdlAmsduAllowed(const uint8_t *) { return false; }
+ void awdlNotePeerWide(const uint8_t *,uint8_t,bool) {}
  bool awdlIsEnabled() { return on; }
  bool awdlGrantSnapshot(mtkawdl::Reservation &out) { out=grant; return on; }
  bool awdlRocTimingSnapshot(AwdlRocTiming &);
