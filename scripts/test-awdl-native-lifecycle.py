@@ -1323,7 +1323,7 @@ def generate(ex: Extractor) -> str:
     text += "void AirportMtkAwdlInterface::resumeSkywalk() {}\n"
     for helper in ["awdlTickUS", "awdlScheduleService", "peerScheduleKnown", "awdlAmsduMode", "awdlAmsduEnabled",
                    "awdlPeerGateMode", "awdlPeerGateSlackUS", "awdlRenewStationOnNoPeer", "amsduZero", "amsduWrite",
-                   "awdlQosMode", "awdlTxBaEnabled"]:
+                   "awdlQosMode", "awdlTxBaEnabled", "awdlAddbaRetryUS"]:
         text += ex.function(INTERFACE, helper)
     for name in names:
         text += ex.function(INTERFACE, "AirportMtkAwdlInterface::" + name)

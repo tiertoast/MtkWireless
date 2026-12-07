@@ -411,9 +411,15 @@ private:
     // planRadio's onlyChannel: the static amtk_awdl_offchan=0 channel, or the
     // AP channel while the idle cap blocks every off-channel window.
     uint8_t planOnlyChannel(uint64_t now);
-    struct AddbaDecline { uint8_t request[24+9]; bool valid; } addbaPending[4] = {};
+    // received: when the peer's ADDBA Request arrived (MtkWireless RA80F:
+    // a request whose station is not programmed yet is retried, not declined).
+    struct AddbaDecline { uint8_t request[24+9]; bool valid; bool retried; uint64_t received; } addbaPending[4] = {};
     uint64_t addbaRequests = 0, addbaQueued = 0, addbaSubmitted = 0, addbaFailed = 0, addbaAccepted = 0;
     uint64_t addbaExpired = 0, addbaDeferred = 0, addbaDropped = 0, delbaReceived = 0;
+    // RA80F: why the HAL refused an RX Block Ack session, and what the retry did.
+    uint64_t addbaDeclined = 0, addbaHalNotFound = 0, addbaHalNotReady = 0, addbaHalOther = 0;
+    uint64_t addbaParseFailed = 0, addbaRetries = 0, addbaRetryAccepted = 0, addbaRetryGaveUp = 0;
+    uint64_t addbaRetryMaxUS = 0;
     // 1.0.20: AWDL TX A-MPDU. Unicast data goes out as QoS TID 0 with a
     // per-destination sequence (amtk_awdl_qos: 0 non-QoS as before, 1 QoS,
     // 2 QoS + the iOS 27 envelope, default 2). We then originate a Block Ack

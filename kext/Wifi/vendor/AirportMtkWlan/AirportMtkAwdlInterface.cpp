@@ -1320,6 +1320,23 @@ static uint32_t awdlTickUS()
     return static_cast<uint32_t>(value);
 }
 
+// MtkWireless RA80F: how long a peer ADDBA Request whose station is not yet
+// programmed (or whose HAL is busy) is retried before it is declined.
+// boot-arg amtk_awdl_addba_retry_us, default 500 ms, 0 = decline at once
+// (as before), at most 2 s.
+static uint32_t awdlAddbaRetryUS()
+{
+    static int value=-1;
+    if(value<0) {
+        int v=500000;
+        if(!PE_parse_boot_argn("amtk_awdl_addba_retry_us",&v,sizeof(v))) v=500000;
+        if(v<0) v=0;
+        if(v>2000000) v=2000000;
+        value=v;
+    }
+    return static_cast<uint32_t>(value);
+}
+
 // Preserve the original millisecond timer path for the rollback setting.
 static void awdlScheduleService(IOTimerEventSource *timer)
 {
@@ -1988,6 +2005,16 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLUMICompletions",txStatusCompletions,64);
     setProperty("MTKAWDLUMICompletionDropped",static_cast<uint64_t>(txStatusDiscarded),64);
     setProperty("MTKAWDLADDBARequests",addbaRequests,64);
+    setProperty("MTKAWDLADDBADeclined",addbaDeclined,64);
+    setProperty("MTKAWDLADDBAHalNotFound",addbaHalNotFound,64);
+    setProperty("MTKAWDLADDBAHalNotReady",addbaHalNotReady,64);
+    setProperty("MTKAWDLADDBAHalOther",addbaHalOther,64);
+    setProperty("MTKAWDLADDBAParseFailed",addbaParseFailed,64);
+    setProperty("MTKAWDLADDBARetries",addbaRetries,64);
+    setProperty("MTKAWDLADDBARetryAccepted",addbaRetryAccepted,64);
+    setProperty("MTKAWDLADDBARetryGaveUp",addbaRetryGaveUp,64);
+    setProperty("MTKAWDLADDBARetryMaxUS",addbaRetryMaxUS,64);
+    setProperty("MTKAWDLADDBARetryBudgetUS",static_cast<uint64_t>(awdlAddbaRetryUS()),32);
     setProperty("MTKAWDLADDBAQueued",addbaQueued,64);
     setProperty("MTKAWDLADDBAAccepted",addbaAccepted,64);
     setProperty("MTKAWDLADDBASubmitted",addbaSubmitted,64);
@@ -2386,17 +2413,52 @@ void AirportMtkAwdlInterface::serviceInGate()
         if(dataPeers.find(peer,now)<0 || state.find(peer)<0 || queueCount>=kDataQueueSize) { ++addbaDropped; continue; }
         uint8_t frame[24+9];
         size_t size=0;
+        const uint64_t received=pending.received;
+        const bool retried=pending.retried;
         if(mtkawdl::parseAddbaRequest(state.mac,request,sizeof(request),&tid,&ssn,&window)) {
             IOReturn ba=hal->awdlRxBlockAck(peer,tid,ssn,window,true);
             if(stopping || !enabled) return;
             now=awdlNow();
+            const uint64_t waited=now>received ? now-received : 0;
             if(ba==kIOReturnSuccess) {
                 size=mtkawdl::buildAddbaAccept(state,request,sizeof(request),window,frame,sizeof(frame));
-                if(size) ++addbaAccepted;
+                if(size) {
+                    ++addbaAccepted;
+                    if(retried) {
+                        ++addbaRetryAccepted;
+                        if(waited>addbaRetryMaxUS) addbaRetryMaxUS=waited;
+                    }
+                }
+            } else {
+                if(ba==kIOReturnNotFound) ++addbaHalNotFound;
+                else if(ba==kIOReturnNotReady) ++addbaHalNotReady;
+                else ++addbaHalOther;
+                // MtkWireless RA80F: the peer's ADDBA often arrives before
+                // the native data path has programmed its station (NotFound),
+                // or while another AWDL firmware operation holds the HAL
+                // (NotReady). A decline makes iOS send single MPDUs, without
+                // aggregation, for tens of seconds (2 MB/s instead of 15 on
+                // hardware). Keep the request and retry until the budget
+                // runs out; only then decline as before.
+                const bool transient=ba==kIOReturnNotFound || ba==kIOReturnNotReady;
+                if(transient && waited<awdlAddbaRetryUS()) {
+                    AddbaDecline *slot=!pending.valid ? &pending : nullptr;
+                    for(auto &other:addbaPending) if(!slot && !other.valid) slot=&other;
+                    if(slot) {
+                        memcpy(slot->request,request,sizeof(request));
+                        slot->received=received; slot->retried=true; slot->valid=true;
+                        ++addbaRetries;
+                        continue;
+                    }
+                }
+                if(transient) ++addbaRetryGaveUp;
             }
             if(queueCount>=kDataQueueSize) { ++addbaDropped; continue; }
+        } else ++addbaParseFailed;
+        if(!size) {
+            size=mtkawdl::buildAddbaDecline(state,request,sizeof(request),frame,sizeof(frame));
+            if(size) ++addbaDeclined;
         }
-        if(!size) size=mtkawdl::buildAddbaDecline(state,request,sizeof(request),frame,sizeof(frame));
         mbuf_t m=size ? makeFrame(frame,size) : NULL;
         if(!m) { ++addbaDropped; continue; }
         unsigned tail=(queueHead+queueCount)%kDataQueueSize;
@@ -3238,6 +3300,8 @@ bool AirportMtkAwdlInterface::receive(void *context,const uint8_t *f,size_t n,ui
                 if(!duplicate && slot<0) ++self->addbaDropped;
                 else if(!duplicate) {
                     memcpy(self->addbaPending[slot].request,f,24+9);
+                    self->addbaPending[slot].received=awdlNow();
+                    self->addbaPending[slot].retried=false;
                     self->addbaPending[slot].valid=true;
                 }
             } else if(f[25]==mtkawdl::addbaResponse && n>=24+9) {
