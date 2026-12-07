@@ -2043,7 +2043,8 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLRxReorderHolesSkipped",rxReorderHolesSkipped,64);
     setProperty("MTKAWDLRxReorderWindowSkipped",rxReorderWindowSkipped,64);
     setProperty("MTKAWDLRxReorderLate",rxReorderLate,64);
-    setProperty("MTKAWDLRxReorderDuplicate",rxReorderDuplicate,64);
+    setProperty("MTKAWDLRxReorderSubframes",rxReorderSubframes,64);
+    setProperty("MTKAWDLRxReorderChainFull",rxReorderChainFull,64);
     setProperty("MTKAWDLRxReorderResync",rxReorderResync,64);
     setProperty("MTKAWDLRxReorderAllocFailed",rxReorderAllocFailed,64);
     setProperty("MTKAWDLRxReorderMaxHeldUS",rxReorderMaxHeldUS,64);
@@ -3283,36 +3284,55 @@ void AirportMtkAwdlInterface::recordInvalidDataRx(const uint8_t *f,size_t n,
 // MtkWireless RA80G: RX Block Ack reorder buffer, per peer and TID, keyed by
 // the 802.11 MPDU sequence (mac80211 ieee80211_sta_manage_reorder_buf, mt76
 // agg-rx.c). Only sessions we accepted with ADDBA are reordered; in-order
-// frames pass straight through, only frames after a gap are copied. A frame
-// leaves the buffer through receive() again, with rxReorderBypass set, so
-// replay/A-MSDU/native delivery stay exactly the existing path. Every slot
-// is detached and head advanced BEFORE delivery, so nested RX or a reset
-// from a native callback sees a consistent buffer.
+// frames pass straight through, only frames after a gap are copied. The
+// MT7922 splits an A-MSDU into one RX frame per subframe, all carrying the
+// MPDU's sequence (mt76 regroups them with the RXD first/last flags, which
+// the HAL does not pass up): a slot therefore keeps a chain, and the frames
+// right after the one that fills a gap (same sequence) go out before the run
+// it unblocks. A frame leaves the buffer through receive() again, with
+// rxReorderBypass set, so replay/A-MSDU/native delivery stay exactly the
+// existing path. Every slot is detached and head advanced BEFORE delivery,
+// so nested RX or a reset from a native callback sees a consistent buffer.
+void AirportMtkAwdlInterface::rxReorderFreeSlot(RxReorderSlot &s)
+{
+    for(RxReorderFrame *f=s.first;f;) {
+        RxReorderFrame *next=f->next;
+        IOFree(f,sizeof(*f)+f->length);
+        f=next;
+    }
+    bzero(&s,sizeof(s));
+}
+
 void AirportMtkAwdlInterface::rxReorderRelease(RxReorder &r,uint64_t now)
 {
+    r.releasePending=false;
     while(r.active && r.stored) {
         RxReorderSlot &s=r.slots[r.head&63];
-        if(!s.frame) break;
-        uint8_t *frame=s.frame; uint32_t length=s.length;
-        uint8_t channel=s.channel; int8_t rssi=s.rssi;
+        if(!s.first) break;
+        RxReorderFrame *chain=s.first;
         uint64_t held=now>s.received ? now-s.received : 0;
-        s.frame=nullptr; --r.stored; r.head=(r.head+1)&0xfff;
-        ++rxReorderReleased;
+        bzero(&s,sizeof(s)); --r.stored; r.head=(r.head+1)&0xfff;
         if(held>rxReorderMaxHeldUS) rxReorderMaxHeldUS=held;
-        --dataRxFrames;  // receive() counts it again
-        rxReorderBypass=true;
-        receive(this,frame,length,channel,rssi);
-        rxReorderBypass=false;
-        IOFree(frame,length);
+        while(chain) {
+            RxReorderFrame *next=chain->next;
+            ++rxReorderReleased;
+            --dataRxFrames;  // receive() counts it again
+            rxReorderBypass=true;
+            receive(this,reinterpret_cast<const uint8_t *>(chain+1),chain->length,chain->channel,chain->rssi);
+            rxReorderBypass=false;
+            IOFree(chain,sizeof(*chain)+chain->length);
+            chain=next;
+        }
     }
 }
 
 // Deliver everything held, in sequence order, skipping the gaps.
 void AirportMtkAwdlInterface::rxReorderDrain(RxReorder &r,uint64_t now)
 {
+    if(r.releasePending) rxReorderRelease(r,now);
     for(unsigned guard=0;r.active && r.stored && guard<64;++guard) {
         unsigned k=0;
-        while(k<64 && !r.slots[(r.head+k)&63].frame) ++k;
+        while(k<64 && !r.slots[(r.head+k)&63].first) ++k;
         if(k>=64) break;
         rxReorderHolesSkipped+=k;
         r.head=(r.head+k)&0xfff;
@@ -3324,9 +3344,10 @@ void AirportMtkAwdlInterface::rxReorderFlush(uint64_t now)
 {
     const uint64_t timeout=awdlRxReorderUS();
     for(auto &r:rxReorder) {
+        if(r.active && r.releasePending) rxReorderRelease(r,now);
         for(unsigned guard=0;r.active && r.stored && guard<64;++guard) {
             unsigned k=0;
-            while(k<64 && !r.slots[(r.head+k)&63].frame) ++k;
+            while(k<64 && !r.slots[(r.head+k)&63].first) ++k;
             if(k>=64) break;
             if(k) {
                 if(now<r.slots[(r.head+k)&63].received+timeout) break;
@@ -3342,7 +3363,7 @@ void AirportMtkAwdlInterface::rxReorderFlush(uint64_t now)
 void AirportMtkAwdlInterface::rxReorderReset()
 {
     for(auto &r:rxReorder) {
-        for(auto &s:r.slots) if(s.frame) { IOFree(s.frame,s.length); s.frame=nullptr; }
+        for(auto &s:r.slots) rxReorderFreeSlot(s);
         bzero(&r,sizeof(r));
     }
     rxReorderBypass=false;
@@ -3361,7 +3382,7 @@ void AirportMtkAwdlInterface::rxReorderStart(const uint8_t *peer,uint8_t tid,uin
     if(!r) return;
     // A renewed or evicted session hands over what it holds, in order.
     if(r->active) rxReorderDrain(*r,now);
-    for(auto &s:r->slots) if(s.frame) { IOFree(s.frame,s.length); s.frame=nullptr; }
+    for(auto &s:r->slots) rxReorderFreeSlot(s);
     bzero(r,sizeof(*r));
     memcpy(r->peer,peer,6); r->tid=tid;
     r->head=ssn&0xfff; r->started=true; r->lastRx=now; r->active=true;
@@ -3373,14 +3394,14 @@ void AirportMtkAwdlInterface::rxReorderStop(const uint8_t *peer,uint8_t tid,uint
     for(auto &r:rxReorder) {
         if(!r.active || r.tid!=tid || memcmp(r.peer,peer,6)) continue;
         rxReorderDrain(r,now);
-        for(auto &s:r.slots) if(s.frame) { IOFree(s.frame,s.length); s.frame=nullptr; }
+        for(auto &s:r.slots) rxReorderFreeSlot(s);
         bzero(&r,sizeof(r));
     }
 }
 
-// Returns true when the frame was consumed here (buffered, delivered in
-// order with what it unblocked, or a duplicate of a held frame). false: the
-// caller delivers it now, as without reordering.
+// Returns true when the frame was consumed here (buffered, or delivered in
+// order with what it unblocked). false: the caller delivers it now, as
+// without reordering.
 bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t channel,int8_t rssi,uint64_t now)
 {
     if(!awdlRxReorderUS() || n<26 || n>16384) return false;
@@ -3393,6 +3414,14 @@ bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t c
     for(auto &x:rxReorder) if(x.active && x.tid==tid && !memcmp(x.peer,f+10,6)) { r=&x; break; }
     if(!r) return false;
     const uint16_t seq=mtkawdl::le16(f+22)>>4;
+    const uint16_t previous=(r->head-1)&0xfff;
+    if(r->releasePending) {
+        // More subframes of the MPDU that just filled a gap: they precede
+        // the frames it unblocked.
+        if(seq==previous) { r->lastRx=now; ++rxReorderSubframes; return false; }
+        rxReorderRelease(*r,now);
+        if(!r->active) return false;
+    }
     // After a long silence the sender's sequence is unrelated to ours.
     if(!r->stored && r->lastRx && now>r->lastRx && now-r->lastRx>1000000) r->started=false;
     r->lastRx=now;
@@ -3400,6 +3429,8 @@ bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t c
     uint16_t ahead=(seq-r->head)&0xfff;
     if(ahead>=2048) {
         uint16_t behind=(r->head-seq)&0xfff;
+        // The next subframe of the last MPDU delivered in order.
+        if(behind==1) { ++rxReorderSubframes; return false; }
         // Already released or given up on: the MSDU replay window decides.
         if(behind<=64) { ++rxReorderLate; return false; }
         // Far behind: the sender restarted its sequence.
@@ -3414,7 +3445,7 @@ bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t c
         for(unsigned guard=0;r->active && guard<4096;++guard) {
             uint16_t left=(target-r->head)&0xfff;
             if(!left || left>=2048) break;
-            if(r->slots[r->head&63].frame) rxReorderRelease(*r,now);
+            if(r->slots[r->head&63].first) rxReorderRelease(*r,now);
             else { ++rxReorderWindowSkipped; r->head=(r->head+1)&0xfff; }
         }
         if(!r->active) return false;
@@ -3422,24 +3453,24 @@ bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t c
         if(ahead>=64) return false;
     }
     RxReorderSlot &s=r->slots[seq&63];
-    if(!ahead && !s.frame) {
+    if(!ahead && !s.first) {
         ++rxReorderInOrder;
         r->head=(seq+1)&0xfff;
-        if(!r->stored) return false;  // nothing waits on it: fast path
-        // Deliver this one first, then the run it completes.
-        --dataRxFrames;
-        rxReorderBypass=true;
-        receive(this,f,n,channel,rssi);
-        rxReorderBypass=false;
-        rxReorderRelease(*r,awdlNow());
-        return true;
+        // Nothing waits on it: fast path. Otherwise it goes out now and the
+        // run it completes after its remaining subframes.
+        if(r->stored) r->releasePending=true;
+        return false;
     }
-    if(s.frame) { ++rxReorderDuplicate; return true; }
-    uint8_t *copy=static_cast<uint8_t *>(IOMalloc(n));
-    if(!copy) { ++rxReorderAllocFailed; return false; }
-    memcpy(copy,f,n);
-    s.frame=copy; s.length=static_cast<uint32_t>(n); s.received=now; s.channel=channel; s.rssi=rssi;
-    ++r->stored; ++rxReorderBuffered;
+    if(s.count>=16) { ++rxReorderChainFull; return false; }
+    auto *frame=static_cast<RxReorderFrame *>(IOMalloc(sizeof(RxReorderFrame)+n));
+    if(!frame) { ++rxReorderAllocFailed; return false; }
+    frame->next=nullptr; frame->length=static_cast<uint32_t>(n);
+    frame->channel=channel; frame->rssi=rssi;
+    memcpy(frame+1,f,n);
+    if(s.first) { s.last->next=frame; ++rxReorderSubframes; }
+    else { s.first=frame; s.received=now; ++r->stored; }
+    s.last=frame; ++s.count;
+    ++rxReorderBuffered;
     return true;
 }
 

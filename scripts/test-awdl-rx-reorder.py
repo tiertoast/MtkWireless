@@ -21,11 +21,11 @@ def function(signature):
     return source[start:source.index('\n}\n', start) + 3]
 
 
-start = header.index('    struct RxReorderSlot {')
+start = header.index('    struct RxReorderFrame {')
 fields = header[start:header.index('    void rxReorderStart(', start)]
 helper = function('static uint32_t awdlRxReorderUS()')
 methods = ''
-names = ['rxReorderRelease', 'rxReorderDrain', 'rxReorderFlush', 'rxReorderReset',
+names = ['rxReorderFreeSlot', 'rxReorderRelease', 'rxReorderDrain', 'rxReorderFlush', 'rxReorderReset',
          'rxReorderStart', 'rxReorderStop', 'rxReorderInput']
 for name in names:
     start = source.index('AirportMtkAwdlInterface::' + name + '(')
@@ -61,6 +61,7 @@ struct AirportMtkAwdlInterface {
     void rxReorderFlush(uint64_t);
     void rxReorderRelease(RxReorder&,uint64_t);
     void rxReorderDrain(RxReorder&,uint64_t);
+    void rxReorderFreeSlot(RxReorderSlot&);
     bool rxReorderInput(const uint8_t*,size_t,uint8_t,int8_t,uint64_t);
     // Model of receive(): counts the frame, runs the reorder layer exactly
     // as the production data arm does, then "delivers" it.
@@ -112,9 +113,11 @@ int main() {
         expect(d,{3171,3172},"held");
         assert(live==4 && d.rxReorderBuffered==4);
         clockUS+=2500; rx(d,3173);
+        expect(d,{3171,3172,3173},"filler-first");
+        d.rxReorderFlush(clockUS);
         expect(d,{3171,3172,3173,3174,3175,3176,3177},"filled");
         assert(!live && d.rxReorderReleased==4 && d.rxReorderMaxHeldUS==2500 && d.dataRxFrames==7);
-        for(size_t i=2;i<d.out.size();++i) assert(d.out[i].bypass);
+        assert(!d.out[2].bypass); for(size_t i=3;i<d.out.size();++i) assert(d.out[i].bypass);
     }
     { // A hole the peer never fills is skipped after the timeout, not before.
         AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
@@ -133,12 +136,31 @@ int main() {
         clockUS+=50000; d.rxReorderFlush(clockUS); expect(d,{101,103},"second-hole");
         assert(d.rxReorderTimedOut==2 && d.rxReorderHolesSkipped==2 && !live);
     }
-    { // Duplicate of a held MPDU is dropped; one already delivered is late.
+    { // A second frame with a held sequence is kept with it (A-MSDU
+      // subframe; a true duplicate is the MSDU replay window's job).
         AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
-        rx(d,0); rx(d,2); rx(d,2); assert(d.rxReorderDuplicate==1 && live==1);
-        rx(d,0); assert(d.rxReorderLate==1);
-        rx(d,1); expect(d,{0,0,1,2},"dup");
+        rx(d,0); rx(d,2); rx(d,2); assert(d.rxReorderSubframes==1 && live==2);
+        rx(d,0); assert(d.rxReorderSubframes==2);
+        rx(d,1); d.rxReorderFlush(clockUS); expect(d,{0,0,1,2,2},"same-seq");
         assert(!live);
+    }
+    { // RA80G-2, observed on hardware 7 Dec 22:34: the MT7922 hands up each
+      // A-MSDU subframe as its own frame with the MPDU's sequence. None may
+      // be dropped, and the filler's subframes precede the run it unblocks.
+        AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
+        rx(d,0); rx(d,0); rx(d,2); rx(d,2); rx(d,3); rx(d,3);
+        expect(d,{0,0},"amsdu-held"); assert(live==4);
+        rx(d,1); rx(d,1); expect(d,{0,0,1,1},"amsdu-filler");
+        rx(d,4); expect(d,{0,0,1,1,2,2,3,3,4},"amsdu-run"); assert(!live);
+        rx(d,4); rx(d,5); rx(d,5); expect(d,{0,0,1,1,2,2,3,3,4,4,5,5},"amsdu-inorder");
+        assert(!live && d.rxReorderLate==0);
+    }
+    { // A runaway chain is bounded: the 17th frame of one sequence passes.
+        AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
+        for(int i=0;i<17;++i) rx(d,1);
+        expect(d,{1},"chain-full"); assert(d.rxReorderChainFull==1 && live==16);
+        rx(d,0); d.rxReorderFlush(clockUS);
+        assert(d.out.size()==18 && !live);
     }
     { // Beyond the 64 window: slide it, releasing what is held, skipping gaps.
         AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
@@ -146,11 +168,13 @@ int main() {
         // head moves to 70-63=7: 1,2 released (0 skipped), 3..6 skipped; 70 held.
         expect(d,{1,2},"slide"); assert(live==1 && d.rxReorderWindowSkipped>=5);
         for(uint16_t s=7;s<70;++s) rx(d,s);
+        d.rxReorderFlush(clockUS);
         auto v=seqs(d); assert(v.size()==2+64 && v.back()==70); assert(!live);
     }
     { // 12-bit wrap.
         AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,4094,clockUS);
         rx(d,4094); rx(d,0); rx(d,1); rx(d,4095);
+        expect(d,{4094,4095},"wrap-filler"); d.rxReorderFlush(clockUS);
         expect(d,{4094,4095,0,1},"wrap"); assert(!live);
     }
     { // A sender that restarts its sequence far behind is followed.
@@ -165,14 +189,15 @@ int main() {
         auto f=frame(3); f[0]=0x08; AirportMtkAwdlInterface::receive(&d,f.data(),f.size(),44,-50);
         auto g=frame(4); g[4]=0x33; AirportMtkAwdlInterface::receive(&d,g.data(),g.size(),44,-50);
         expect(d,{0,7,9,3,4},"independent"); assert(live==1);
-        rx(d,1); expect(d,{0,7,9,3,4,1,2},"independent-fill"); assert(!live);
+        rx(d,1); d.rxReorderFlush(clockUS); expect(d,{0,7,9,3,4,1,2},"independent-fill"); assert(!live);
     }
     { // DELBA drains in order; a new ADDBA restarts at its SSN.
         AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
         rx(d,0); rx(d,3); rx(d,2);
         d.rxReorderStop(peer,0,clockUS); expect(d,{0,2,3},"delba");
         assert(!live); rx(d,9); expect(d,{0,2,3,9},"after-delba");
-        d.rxReorderStart(peer,0,50,clockUS); rx(d,51); rx(d,50); expect(d,{0,2,3,9,50,51},"readdba");
+        d.rxReorderStart(peer,0,50,clockUS); rx(d,51); rx(d,50); d.rxReorderFlush(clockUS);
+        expect(d,{0,2,3,9,50,51},"readdba");
         assert(!live && d.rxReorderSessions==2);
     }
     { // Eviction when all 8 sessions are busy hands over the oldest's frames.
@@ -197,7 +222,7 @@ int main() {
         rx(d,0); clockUS+=1500000; rx(d,40); rx(d,41); expect(d,{0,40,41},"idle"); assert(!live);
     }
     assert(!live);
-    puts("PASS rx-reorder: in-order fast path, observed 3173 retransmission, timeouts, duplicates, late frames, window slide, wrap, resync, independence, DELBA/ADDBA, eviction, reset, alloc failure, idle");
+    puts("PASS rx-reorder: in-order fast path, observed 3173 retransmission, A-MSDU subframes split by the MT7922 (none dropped, filler first), chain bound, timeouts, duplicates, late frames, window slide, wrap, resync, independence, DELBA/ADDBA, eviction, reset, alloc failure, idle");
     return 0;
 }
 '''
