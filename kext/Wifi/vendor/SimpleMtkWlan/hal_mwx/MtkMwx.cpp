@@ -682,6 +682,17 @@ struct mwx_softc {
     bool sc_awdl_wide_hint_known[4];
     uint8_t sc_awdl_wide_hint_next;
     uint64_t sc_awdl_peer_add_wide, sc_awdl_peer_add_narrow, sc_awdl_peer_add_unknown;
+    // Peer record upgrades done after awdlPeer(add), from mwx_awdl_upgrade_task:
+    // bit 0 = 80 MHz (VHT80 announced after the peer was added), bit 1 = HE
+    // (the peer sends us HE data). rec_* is what the firmware record holds.
+    uint8_t sc_awdl_peer_rec_bw[3], sc_awdl_peer_upgrade[3];
+    bool sc_awdl_peer_rec_he[3];
+    uint8_t sc_awdl_he_bss;      // AWDL BSS HE info: 0 not sent, 1 accepted, 2 refused
+    bool sc_awdl_he_off;         // HE peer record refused this session
+    bool sc_awdl_bss_ax;         // AWDL BSS created with the 5 GHz AX phymode bit
+    uint64_t sc_awdl_peer_up_wide, sc_awdl_peer_up_he, sc_awdl_peer_up_failed;
+    uint64_t sc_awdl_he_rx_seen, sc_awdl_upgrade_busy;
+    struct task sc_awdl_upgrade_task;
     // RA TXS of TX-BA data, same layout as sc_awdl_rx_phy: mode
     // CCK/OFDM/HT/VHT/other, bandwidth 20/40/80/160, NSS 1/2, MCS 0-15.
     uint64_t sc_awdl_ra_txs_phy[27];
@@ -1138,6 +1149,9 @@ int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
 static int mwx_send_assoc_status(struct mwx_softc *, uint32_t, void *, size_t);
 static bool mwx_awdl_ra_enabled();
 static bool mwx_awdl_txba_enabled();
+static bool mwx_awdl_he_peer_enabled();
+void mwx_awdl_upgrade_task(void *);
+static void mwx_awdl_note_peer_he_rx(mwx_softc *sc,const uint8_t *ta);
 int	mwx_mcu_send_mbuf_wait(struct mwx_softc *, uint32_t, struct mbuf *);
 void	mwx_mcu_rx_event(struct mwx_softc *, struct mbuf *);
 int	mwx_mcu_wait_resp_int(struct mwx_softc *, uint32_t, int, uint32_t *);
@@ -2621,6 +2635,8 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
             ++sc->sc_awdl_rx_phy[9+(nss ? 1 : 0)];
             ++sc->sc_awdl_rx_phy[11+(rate&0xf)];
             sc->sc_awdl_rx_last_rate=rate;
+            if (mode==MT_PHY_TYPE_HE_SU || mode==MT_PHY_TYPE_HE_EXT_SU)
+                mwx_awdl_note_peer_he_rx(sc, mtod(m, const uint8_t *)+10);
         }
         if (rxi.rxi_chan > 14 && sc->sc_awdl_roc.granted &&
             rxi.rxi_chan == sc->sc_awdl_roc.channel) {
@@ -3255,6 +3271,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	sc->sc_bgscan_dwell = MWX_BGSCAN_DWELL_AUTO;
 	task_set(&sc->sc_fullreset_task, mwx_fullreset_task, sc, "mwx_fullreset");
 	task_set(&sc->sc_ba_task, mwx_ba_task, sc, "mwx_ba");
+	task_set(&sc->sc_awdl_upgrade_task, mwx_awdl_upgrade_task, sc, "mwx_awdlup");
 
 	/*
 	 * We cannot read the MAC address without loading the
@@ -7776,6 +7793,10 @@ mt7921_mcu_uni_add_dev(struct mwx_softc *sc, struct mwx_vif *mvif,
             basic_req.basic.bcn_interval = htole16(100);
             basic_req.basic.dtim_period = 1;
             basic_req.basic.phymode = PHY_MODE_A | PHY_MODE_AN | PHY_MODE_AC;
+            // MtkWireless (HE peers): AX lets firmware RA use HE rates for a
+            // peer record that carries HE (mwx_awdl_upgrade_task).
+            sc->sc_awdl_bss_ax = mwx_awdl_he_peer_enabled();
+            if (sc->sc_awdl_bss_ax) basic_req.basic.phymode |= PHY_MODE_AX_5G;
             basic_req.basic.nonht_basic_phy = htole16(PHY_TYPE_BIT_OFDM);
             memcpy(basic_req.basic.bssid, mtkawdl::bssid, ETHER_ADDR_LEN);
         }
@@ -7851,6 +7872,14 @@ printf("%s: %s cmd %x wcid %d\n", DEVNAME(sc), __func__, cmd, mn->wcid);
     if (mvif == &sc->sc_awdl_vif && enable && basic_req.basic.phymode) {
         rv = mwx_send_assoc_status(sc,cmd,data,len);
         if (rv == 0) { sc->sc_awdl_ra_bss = 1; return 0; }
+        // Refused with AX: retry the same profile without AX, HE off.
+        if ((basic_req.basic.phymode & PHY_MODE_AX_5G) && sc->sc_awdl_epoch == awdlEpoch) {
+            MWX_DEV_LOG(sc, "AWDL BSS with AX refused rv=%d; retry without AX\n", rv);
+            basic_req.basic.phymode &= ~PHY_MODE_AX_5G;
+            sc->sc_awdl_bss_ax = false; sc->sc_awdl_he_off = true;
+            rv = mwx_send_assoc_status(sc,cmd,data,len);
+            if (rv == 0) { sc->sc_awdl_ra_bss = 1; return 0; }
+        }
         // Refused: restore the 1.1.3 P2P discovery BSS, fixed-rate ladder.
         MWX_DEV_LOG(sc, "AWDL RA BSS profile refused rv=%d; P2P BSS, RA off\n", rv);
         sc->sc_awdl_ra_bss = 2; sc->sc_awdl_ra_off = true;
@@ -11797,6 +11826,213 @@ bool MtkMwx::awdlAmsduAllowed(const uint8_t *mac)
     return allowed;
 }
 
+// HE peer records (boot-arg amtk_awdl_he_peer, default 1, 0 off). When an
+// AWDL peer sends us HE data, its record is upgraded to HE so firmware RA
+// and the MAC treat it as an HE station (2026-12-07: iPhone 17 Pro sent HE80
+// 2SS MCS11 but only ~1.4k frames/s, 1.9-4.9 MB/s; Arxusion's HE record was
+// its fix for the same direction). iOS omits HE capabilities from AWDL, so
+// the record is a conservative one: LDPC, 0.8 us GI, A-MSDU in A-MPDU, 2SS
+// MCS 0-11, 40/80 MHz only when the record is 80 MHz.
+static bool mwx_awdl_he_peer_enabled()
+{
+    static int value=-1;
+    if(value<0) {
+        int parsed=1;
+        PE_parse_boot_argn("amtk_awdl_he_peer",&parsed,sizeof(parsed));
+        value=parsed!=0;
+    }
+    return value;
+}
+
+// HT/VHT(/HE)/PHY/RA/STATE TLVs of an AWDL peer record on firmware RA.
+static void mwx_awdl_append_peer_rate_tlvs(mwx_softc *com,mbuf_t msg,uint16_t *count,
+    bool peerWide,bool peerHe)
+{
+    const bool vht=mwx_awdl_phy()>=1;
+    const bool ldpc=mwx_awdl_ldpc_enabled();
+    const bool sgi=mwx_awdl_sgi_enabled();
+    uint16_t htCap=IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT;
+    if(ldpc) htCap|=IEEE80211_HTCAP_LDPC;
+    if(sgi) htCap|=IEEE80211_HTCAP_SGI20;
+    // 80 MHz peer (Arxusion): 20/40 capable, SGI40.
+    if(vht && peerWide) {
+        htCap|=IEEE80211_HTCAP_CBW20_40;
+        if(sgi) htCap|=IEEE80211_HTCAP_SGI40;
+    }
+    auto sht=(sta_rec_ht *)mwx_append_tlv(msg,count,STA_REC_HT,sizeof(sta_rec_ht));
+    sht->ht_cap=htole16(htCap);
+    if(vht) {
+        uint32_t vhtCap=IEEE80211_VHTCAP_MAX_MPDU_LENGTH_3895 |
+            (7U << IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT);
+        if(ldpc) vhtCap|=IEEE80211_VHTCAP_RXLDPC;
+        if(peerWide && sgi) vhtCap|=IEEE80211_VHTCAP_SHORT_GI_80;
+        auto svht=(sta_rec_vht *)mwx_append_tlv(msg,count,STA_REC_VHT,sizeof(sta_rec_vht));
+        svht->vht_cap=htole32(vhtCap);
+        // 2 streams MCS 0..8 (code 1): VHT20 MCS 9 is not valid for
+        // 1-2 streams, and RA would otherwise try it (Arxusion: 0xfff5
+        // below 80 MHz). At 80 MHz MCS 9 is valid for 2 streams (0xfffa).
+        svht->vht_rx_mcs_map=htole16(peerWide ? 0xfffa : 0xfff5);
+        svht->vht_tx_mcs_map=htole16(peerWide ? 0xfffa : 0xfff5);
+    }
+    if(vht && peerHe) {
+        const uint16_t ours=le16toh(com->sc_ic.ic_he_mcs_nss_supp.tx_mcs_80);
+        const uint16_t mcs80=(ours && ours!=0xffff) ?
+            ieee80211_he_mcs_intersection(0xfffa,ours) : 0xfffa;
+        uint32_t cap=STA_REC_HE_CAP_SU_PPDU_1LTF_8US_GI | STA_REC_HE_CAP_AMSDU_IN_AMPDU;
+        if(ldpc) cap|=STA_REC_HE_CAP_LDPC;
+        auto he=(sta_rec_he *)mwx_append_tlv(msg,count,STA_REC_HE,sizeof(sta_rec_he));
+        he->he_cap=htole32(cap);
+        he->bw_set=peerWide ? 0x02 : 0;   // 40/80 MHz in 5 GHz (PHY cap0 bit 2)
+        he->pkt_ext=2;
+        he->max_nss_mcs[CMD_HE_MCS_BW80]=htole16(mcs80);
+        auto he2=(sta_rec_he_v2 *)mwx_append_tlv(msg,count,STA_REC_HE_V2,sizeof(sta_rec_he_v2));
+        he2->he_mac_cap[4]=IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU;
+        he2->he_phy_cap[0]=peerWide ? IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G : 0;
+        he2->he_phy_cap[1]=IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US |
+            (ldpc ? IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD : 0);
+        he2->pkt_ext=2;
+        he2->max_nss_mcs[CMD_HE_MCS_BW80]=htole16(mcs80);
+    }
+    auto phy=(sta_rec_phy *)mwx_append_tlv(msg,count,STA_REC_PHY,sizeof(sta_rec_phy));
+    phy->basic_rate=htole16(0x0150);
+    phy->phy_type=PHY_TYPE_BIT_OFDM | PHY_TYPE_BIT_HT | (vht ? PHY_TYPE_BIT_VHT : 0) |
+        ((vht && peerHe) ? PHY_TYPE_BIT_HE : 0);
+    // 64 KB HT A-MPDU; Arxusion's verified RA profile adds 8 us MPDU
+    // start spacing (0x1b), as in the iPhone-facing WTBL.
+    phy->ampdu=0x1b;
+    phy->rcpi=0xdc;
+    auto ra=(sta_rec_ra_info *)mwx_append_tlv(msg,count,STA_REC_RA,sizeof(sta_rec_ra_info));
+    ra->legacy=htole16(RA_LEGACY_OFDM);
+    ra->rx_mcs_bitmask[0]=0xff;
+    ra->rx_mcs_bitmask[1]=0xff;
+    auto st=(sta_rec_state *)mwx_append_tlv(msg,count,STA_REC_STATE,sizeof(sta_rec_state));
+    st->state=2; // MT76_STA_INFO_STATE_ASSOC
+    if(vht) st->vht_opmode=(peerWide ? CMD_CBW_80MHZ : CMD_CBW_20MHZ) | ((2 - 1) << 4);
+}
+
+// HE BSS info for the AWDL BSS (as mt7921_mcu_set_bss_he, no BSS color).
+static int mwx_awdl_send_bss_he(mwx_softc *sc,uint32_t epoch)
+{
+    struct {
+        uint8_t bss_idx, pad[3];
+        struct bss_info_uni_he he;
+        struct bss_info_uni_bss_color bss_color;
+    } __packed req={};
+    req.bss_idx=sc->sc_awdl_vif.idx;
+    req.he.tag=htole16(UNI_BSS_INFO_HE_BASIC);
+    req.he.len=htole16(sizeof(req.he));
+    req.he.he_pe_duration=DEFAULT_HE_PE_DURATION;
+    req.he.he_rts_thres=htole16(DEFAULT_HE_DURATION_RTS_THRES);
+    req.he.max_nss_mcs[CMD_HE_MCS_BW80]=sc->sc_ic.ic_he_mcs_nss_supp.tx_mcs_80;
+    req.he.max_nss_mcs[CMD_HE_MCS_BW160]=htole16(0xffff);
+    req.he.max_nss_mcs[CMD_HE_MCS_BW8080]=htole16(0xffff);
+    if(!req.he.max_nss_mcs[CMD_HE_MCS_BW80] || req.he.max_nss_mcs[CMD_HE_MCS_BW80]==0xffff)
+        req.he.max_nss_mcs[CMD_HE_MCS_BW80]=htole16(0xfffa);
+    req.bss_color.tag=htole16(UNI_BSS_INFO_BSS_COLOR);
+    req.bss_color.len=htole16(sizeof(req.bss_color));
+    int rv=mwx_send_assoc_status(sc,MCU_UNI_CMD_BSS_INFO_UPDATE,&req,sizeof(req));
+    if(!mwx_awdl_current(sc,epoch)) return ECANCELED;
+    MWX_DEV_LOG(sc,"AWDL BSS HE rv=%d\n",rv);
+    return rv;
+}
+
+// RX path: an AWDL data frame from `ta` was HE. Mark that peer for an HE
+// record upgrade. Cheap unlocked prefilter, decision under sc_awdl_lock.
+static void mwx_awdl_note_peer_he_rx(mwx_softc *sc,const uint8_t *ta)
+{
+    if(!mwx_awdl_he_peer_enabled() || sc->sc_awdl_he_off || !sc->sc_awdl_bss_ax ||
+       sc->sc_awdl_ra_off || !sc->sc_awdl_lock) return;
+    int index=-1;
+    for(unsigned i=0;i<3;++i)
+        if(sc->sc_awdl_peer_used[i] && !sc->sc_awdl_peer_rec_he[i] &&
+           !(sc->sc_awdl_peer_upgrade[i]&2) && !memcmp(sc->sc_awdl_peers[i].ni.ni_macaddr,ta,6)) { index=i; break; }
+    if(index<0) return;
+    bool queue=false;
+    IOLockLock(sc->sc_awdl_lock);
+    if(sc->sc_awdl_peer_used[index] && !sc->sc_awdl_peer_rec_he[index] &&
+       !(sc->sc_awdl_peer_upgrade[index]&2) && !memcmp(sc->sc_awdl_peers[index].ni.ni_macaddr,ta,6)) {
+        sc->sc_awdl_peer_upgrade[index]|=2; ++sc->sc_awdl_he_rx_seen; queue=true;
+    }
+    IOLockUnlock(sc->sc_awdl_lock);
+    if(queue) task_add(sc->sc_nswq,&sc->sc_awdl_upgrade_task);
+}
+
+// Re-send AWDL peer records whose 80 MHz announcement arrived late or that
+// send HE. No WTBL TLV: the WTBL (and its BA state) stays as created.
+void mwx_awdl_upgrade_task(void *arg)
+{
+    auto *sc=static_cast<mwx_softc *>(arg);
+    MwxAwdlCall call(sc);
+    if(!call.valid() || !sc->sc_awdl_enabled) return;
+    MwxAwdlOperation operation(sc);
+    if(!operation.valid()) {
+        IOLockLock(sc->sc_awdl_lock); ++sc->sc_awdl_upgrade_busy; IOLockUnlock(sc->sc_awdl_lock);
+        return;   // flags stay set; the next HE frame or announcement retries
+    }
+    for(unsigned index=0;index<3;++index) {
+        uint8_t mac[6], flags; uint8_t recBw; bool recHe;
+        IOLockLock(sc->sc_awdl_lock);
+        flags=sc->sc_awdl_peer_upgrade[index]; sc->sc_awdl_peer_upgrade[index]=0;
+        const bool used=sc->sc_awdl_peer_used[index];
+        memcpy(mac,sc->sc_awdl_peers[index].ni.ni_macaddr,6);
+        recBw=sc->sc_awdl_peer_rec_bw[index]; recHe=sc->sc_awdl_peer_rec_he[index];
+        IOLockUnlock(sc->sc_awdl_lock);
+        if(!flags || !used || sc->sc_awdl_ra_off) continue;
+        bool wide=recBw==CMD_CBW_80MHZ, he=recHe;
+        if(flags&1) {
+            uint8_t bw=CMD_CBW_20MHZ, center=0;
+            const uint8_t chan=mwx_awdl_ra_rlm_channel(sc,&bw,&center);
+            if(chan && bw==CMD_CBW_80MHZ) {
+                if(sc->sc_awdl_rlm_channel!=chan || sc->sc_awdl_rlm_bw!=CMD_CBW_80MHZ)
+                    (void)mwx_awdl_send_rlm(sc,chan,bw,center,operation.epoch);
+                if(!operation.valid()) return;
+                wide=sc->sc_awdl_rlm_channel==chan && sc->sc_awdl_rlm_bw==CMD_CBW_80MHZ;
+            }
+        }
+        if((flags&2) && !sc->sc_awdl_he_off) {
+            if(sc->sc_awdl_he_bss!=1) {
+                const int rv=mwx_awdl_send_bss_he(sc,operation.epoch);
+                if(!operation.valid()) return;
+                sc->sc_awdl_he_bss=rv ? 2 : 1;
+                if(rv) sc->sc_awdl_he_off=true;
+            }
+            he=sc->sc_awdl_he_bss==1;
+        }
+        if(wide==(recBw==CMD_CBW_80MHZ) && he==recHe) continue;
+        mbuf_t msg=mwx_alloc_sta_req_tlv(sizeof(sta_req_hdr));
+        if(!msg) { ++sc->sc_awdl_peer_up_failed; continue; }
+        uint16_t count=0;
+        auto basic=(sta_rec_basic *)mwx_append_tlv(msg,&count,STA_REC_BASIC,sizeof(sta_rec_basic));
+        basic->conn_type=htole32(STA_TYPE_STA | NETWORK_INFRA);
+        basic->conn_state=CONN_STATE_PORT_SECURE;
+        basic->qos=1;
+        basic->extra_info=htole16(EXTRA_INFO_VER);
+        memcpy(basic->peer_addr,mac,6);
+        if(sc->sc_awdl_ra_bss==1) basic->aid=htole16(1);
+        mwx_awdl_append_peer_rate_tlvs(sc,msg,&count,wide,he);
+        mbuf_t m=mwx_fill_sta_req_hdr(msg,&sc->sc_awdl_vif,sc->sc_awdl_vif.omac_idx,
+            MWX_WTBL_STA+index,count);
+        int seq=0; uint32_t status=0;
+        int rv=m ? mwx_mcu_send_mbuf(sc,MCU_UNI_CMD_STA_REC_UPDATE,m,&seq) : ENOBUFS;
+        if(!operation.valid()) return;
+        if(!rv) rv=mwx_mcu_wait_resp_int(sc,MCU_UNI_CMD_STA_REC_UPDATE,seq,&status);
+        if(!operation.valid()) return;
+        IOLockLock(sc->sc_awdl_lock);
+        if(rv || status) {
+            ++sc->sc_awdl_peer_up_failed;
+            if(he && !recHe) sc->sc_awdl_he_off=true;
+        } else if(sc->sc_awdl_peer_used[index] && !memcmp(sc->sc_awdl_peers[index].ni.ni_macaddr,mac,6)) {
+            if(wide && recBw!=CMD_CBW_80MHZ) ++sc->sc_awdl_peer_up_wide;
+            if(he && !recHe) ++sc->sc_awdl_peer_up_he;
+            sc->sc_awdl_peer_rec_bw[index]=wide ? CMD_CBW_80MHZ : CMD_CBW_20MHZ;
+            sc->sc_awdl_peer_rec_he[index]=he;
+        }
+        IOLockUnlock(sc->sc_awdl_lock);
+        MWX_DEV_LOG(sc,"AWDL peer %u record update wide=%d he=%d rv=%d status=0x%x\n",
+            index,wide,he,rv,status);
+    }
+}
+
 void MtkMwx::awdlNotePeerWide(const uint8_t *mac,uint8_t channels,bool known)
 {
     if(!com || !com->sc_awdl_lock || !mac) return;
@@ -11807,7 +12043,20 @@ void MtkMwx::awdlNotePeerWide(const uint8_t *mac,uint8_t channels,bool known)
     memcpy(com->sc_awdl_wide_hint_mac[slot],mac,6);
     com->sc_awdl_wide_hint_ch[slot]=channels;
     com->sc_awdl_wide_hint_known[slot]=known;
+    // A peer added at 20 MHz before its VHT80 announcement arrived: upgrade.
+    bool queue=false;
+    const uint8_t chan=com->sc_awdl_rlm_channel;
+    if(known && chan && (channels & mwx_awdl_vht80_bit(chan)) && mwx_awdl_ra_bw()>=80 &&
+       !com->sc_awdl_ra80_off && !com->sc_awdl_ra_off) {
+        for(unsigned i=0;i<3;++i) {
+            if(!com->sc_awdl_peer_used[i] || memcmp(com->sc_awdl_peers[i].ni.ni_macaddr,mac,6)) continue;
+            if(com->sc_awdl_peer_rec_bw[i]!=CMD_CBW_80MHZ && !(com->sc_awdl_peer_upgrade[i]&1)) {
+                com->sc_awdl_peer_upgrade[i]|=1; queue=true;
+            }
+        }
+    }
     IOLockUnlock(com->sc_awdl_lock);
+    if(queue) task_add(com->sc_nswq,&com->sc_awdl_upgrade_task);
 }
 
 // 1 = peer announces VHT80 on `channel`, 0 = it announces none there,
@@ -12074,6 +12323,7 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     // is sent, so its accept/refuse outcome (sc_awdl_ra_bss, sc_awdl_ra_off)
     // survives into the session and the peers' STA_REC (aid).
     sc->sc_awdl_ra_bss=0; sc->sc_awdl_ra_off=false;
+    sc->sc_awdl_he_off=false; sc->sc_awdl_bss_ax=false;
     int rv=mt7921_mcu_uni_add_dev(sc,&v,&v.vif_mn,1);
     mwxController()->setProperty("MTKAWDLFirmwareTransportStatus",static_cast<uint64_t>(rv),32);
     MWX_DEV_LOG(sc,"AWDL enable device-bss result=%d\n",rv);
@@ -12175,6 +12425,10 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
     memset(sc->sc_awdl_wide_hint_ch,0,sizeof(sc->sc_awdl_wide_hint_ch));
     memset(sc->sc_awdl_wide_hint_known,0,sizeof(sc->sc_awdl_wide_hint_known));
     sc->sc_awdl_wide_hint_next=0;
+    memset(sc->sc_awdl_peer_rec_bw,0,sizeof(sc->sc_awdl_peer_rec_bw));
+    memset(sc->sc_awdl_peer_upgrade,0,sizeof(sc->sc_awdl_peer_upgrade));
+    memset(sc->sc_awdl_peer_rec_he,0,sizeof(sc->sc_awdl_peer_rec_he));
+    sc->sc_awdl_he_bss=0;
     sc->sc_awdl_ra80_session_acked=0;
     sc->sc_awdl_ra80_session_failed=0;
     sc->sc_awdl_amsdu_session_acked=0;
@@ -12729,6 +12983,15 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLPeerAddWide",com->sc_awdl_peer_add_wide,64);
     mwxController()->setProperty("MTKAWDLPeerAddNarrow",com->sc_awdl_peer_add_narrow,64);
     mwxController()->setProperty("MTKAWDLPeerAddUnknown",com->sc_awdl_peer_add_unknown,64);
+    mwxController()->setProperty("MTKAWDLPeerUpWide",com->sc_awdl_peer_up_wide,64);
+    mwxController()->setProperty("MTKAWDLPeerUpHE",com->sc_awdl_peer_up_he,64);
+    mwxController()->setProperty("MTKAWDLPeerUpFailed",com->sc_awdl_peer_up_failed,64);
+    mwxController()->setProperty("MTKAWDLPeerUpBusy",com->sc_awdl_upgrade_busy,64);
+    mwxController()->setProperty("MTKAWDLHeRxSeen",com->sc_awdl_he_rx_seen,64);
+    mwxController()->setProperty("MTKAWDLHeBss",static_cast<uint64_t>(com->sc_awdl_he_bss),32);
+    mwxController()->setProperty("MTKAWDLHeOff",com->sc_awdl_he_off);
+    mwxController()->setProperty("MTKAWDLBssAX",com->sc_awdl_bss_ax);
+    mwxController()->setProperty("MTKAWDLHePeerEnabled",mwx_awdl_he_peer_enabled());
     mwxController()->setProperty("MTKAWDLRATxsPhyHist",com->sc_awdl_ra_txs_phy,sizeof(com->sc_awdl_ra_txs_phy));
     const auto &tx=com->sc_awdl_tx_status;
     mwxController()->setProperty("MTKAWDLTXDataAcked",tx.dataAcked,64);
@@ -13158,49 +13421,8 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
         memcpy(basic->peer_addr,address,6);
         // MtkWireless (firmware RA): AP-role BSS peers are associated (aid 1).
         if(add && includeRa && com->sc_awdl_ra_bss==1) basic->aid=htole16(1);
-        if(add && includeRa && mwx_awdl_txba_enabled()) {
-            const bool vht=mwx_awdl_phy()>=1;
-            const bool ldpc=mwx_awdl_ldpc_enabled();
-            const bool sgi=mwx_awdl_sgi_enabled();
-            uint16_t htCap=IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT;
-            if(ldpc) htCap|=IEEE80211_HTCAP_LDPC;
-            if(sgi) htCap|=IEEE80211_HTCAP_SGI20;
-            // 80 MHz peer (Arxusion): 20/40 capable, SGI40.
-            if(vht && peerWide) {
-                htCap|=IEEE80211_HTCAP_CBW20_40;
-                if(sgi) htCap|=IEEE80211_HTCAP_SGI40;
-            }
-            auto sht=(sta_rec_ht *)mwx_append_tlv(msg,&count,STA_REC_HT,sizeof(sta_rec_ht));
-            sht->ht_cap=htole16(htCap);
-            if(vht) {
-                uint32_t vhtCap=IEEE80211_VHTCAP_MAX_MPDU_LENGTH_3895 |
-                    (7U << IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT);
-                if(ldpc) vhtCap|=IEEE80211_VHTCAP_RXLDPC;
-                if(peerWide && sgi) vhtCap|=IEEE80211_VHTCAP_SHORT_GI_80;
-                auto svht=(sta_rec_vht *)mwx_append_tlv(msg,&count,STA_REC_VHT,sizeof(sta_rec_vht));
-                svht->vht_cap=htole32(vhtCap);
-                // 2 streams MCS 0..8 (code 1): VHT20 MCS 9 is not valid for
-                // 1-2 streams, and RA would otherwise try it (Arxusion: 0xfff5
-                // below 80 MHz). The fixed ladder never asks for VHT20 MCS 9.
-                // At 80 MHz MCS 9 is valid for 2 streams: 0-9 (Arxusion 0xfffa).
-                svht->vht_rx_mcs_map=htole16(peerWide ? 0xfffa : 0xfff5);
-                svht->vht_tx_mcs_map=htole16(peerWide ? 0xfffa : 0xfff5);
-            }
-            auto phy=(sta_rec_phy *)mwx_append_tlv(msg,&count,STA_REC_PHY,sizeof(sta_rec_phy));
-            phy->basic_rate=htole16(0x0150);
-            phy->phy_type=PHY_TYPE_BIT_OFDM | PHY_TYPE_BIT_HT | (vht ? PHY_TYPE_BIT_VHT : 0);
-            // 64 KB HT A-MPDU; Arxusion's verified RA profile adds 8 us MPDU
-            // start spacing (0x1b), as in the iPhone-facing WTBL below.
-            phy->ampdu=0x1b;
-            phy->rcpi=0xdc;
-            auto ra=(sta_rec_ra_info *)mwx_append_tlv(msg,&count,STA_REC_RA,sizeof(sta_rec_ra_info));
-            ra->legacy=htole16(RA_LEGACY_OFDM);
-            ra->rx_mcs_bitmask[0]=0xff;
-            ra->rx_mcs_bitmask[1]=0xff;
-            auto st=(sta_rec_state *)mwx_append_tlv(msg,&count,STA_REC_STATE,sizeof(sta_rec_state));
-            st->state=2; // MT76_STA_INFO_STATE_ASSOC
-            if(vht) st->vht_opmode=(peerWide ? CMD_CBW_80MHZ : CMD_CBW_20MHZ) | ((2 - 1) << 4);
-        }
+        if(add && includeRa && mwx_awdl_txba_enabled())
+            mwx_awdl_append_peer_rate_tlvs(com,msg,&count,peerWide,false);
         auto wtbl=(sta_rec_wtbl *)mwx_append_tlv(msg,&count,STA_REC_WTBL,sizeof(sta_rec_wtbl));
         wtbl->wlan_idx_lo=wcid; wtbl->operation=WTBL_RESET_AND_SET;
         uint16_t wcount=0, wlen=sizeof(*wtbl);
@@ -13273,6 +13495,9 @@ IOReturn MtkMwx::awdlPeer(const uint8_t *address,bool add)
     memset(&node,0,sizeof(node)); node.wcid=wcid;
     mwx_awdl_reset_rate(com,index);
     if(add) memcpy(node.ni.ni_macaddr,address,6);
+    com->sc_awdl_peer_rec_bw[index]=(add && wantRa && !com->sc_awdl_ra_off) ? peerBw : CMD_CBW_20MHZ;
+    com->sc_awdl_peer_rec_he[index]=false;
+    com->sc_awdl_peer_upgrade[index]=0;
     com->sc_awdl_peer_used[index]=add;
     com->sc_awdl_station_pending[index]=add;
     IOLockUnlock(com->sc_awdl_lock);
