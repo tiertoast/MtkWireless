@@ -326,6 +326,7 @@ private:
     static_assert(sizeof(DataRxSample)==146,"AWDL RX trace format");
     DataRxSample dataRxTrace[64] = {}, dataRxLastRejected = {};
     uint64_t dataRxTraceCount = 0, dataRxDuplicate = 0, dataRxTooOld = 0;
+    uint64_t dataRxOutOfOrder = 0; // RA80G: accepted behind the newest sequence
     void recordDataRx(const uint8_t*,const mtkawdl::DataView&,uint64_t,
         uint8_t,int8_t,uint16_t,uint64_t,bool,uint16_t=0xffff);
     // Rejected frames never reach awdl0 BPF. Keep bounded prefixes so a
@@ -420,6 +421,29 @@ private:
     uint64_t addbaDeclined = 0, addbaHalNotFound = 0, addbaHalNotReady = 0, addbaHalOther = 0;
     uint64_t addbaParseFailed = 0, addbaRetries = 0, addbaRetryAccepted = 0, addbaRetryGaveUp = 0;
     uint64_t addbaRetryMaxUS = 0;
+    // MtkWireless RA80G: RX Block Ack reorder buffer. The MT7922 delivers
+    // A-MPDU subframes as they decode; a retransmitted MPDU arrives after
+    // newer ones (mt76 reorders in the host for the same reason). Without
+    // this, QUIC/TCP saw reordering as loss, and retransmissions more than
+    // 64 MSDUs (A-MSDU) behind were dropped as TooOld.
+    struct RxReorderSlot { uint8_t *frame; uint32_t length; uint64_t received; uint8_t channel; int8_t rssi; };
+    struct RxReorder {
+        uint8_t peer[6]; uint8_t tid; bool active, started; uint16_t head, stored;
+        uint64_t lastRx; RxReorderSlot slots[64];
+    } rxReorder[8] = {};
+    uint64_t rxReorderSessions = 0, rxReorderInOrder = 0, rxReorderBuffered = 0, rxReorderReleased = 0;
+    uint64_t rxReorderTimedOut = 0, rxReorderHolesSkipped = 0, rxReorderWindowSkipped = 0;
+    uint64_t rxReorderLate = 0, rxReorderDuplicate = 0, rxReorderResync = 0, rxReorderAllocFailed = 0;
+    uint64_t rxReorderMaxHeldUS = 0;
+    bool rxReorderBypass = false;
+    void rxReorderStart(const uint8_t*,uint8_t,uint16_t,uint64_t);
+    void rxReorderStop(const uint8_t*,uint8_t,uint64_t);
+    void rxReorderReset();
+    void rxReorderFlush(uint64_t);
+    void rxReorderRelease(RxReorder&,uint64_t);
+    void rxReorderDrain(RxReorder&,uint64_t);
+    bool rxReorderInput(const uint8_t*,size_t,uint8_t,int8_t,uint64_t);
+    void deliverDataMpdu(const uint8_t*,size_t,uint8_t,int8_t,uint64_t);
     // 1.0.20: AWDL TX A-MPDU. Unicast data goes out as QoS TID 0 with a
     // per-destination sequence (amtk_awdl_qos: 0 non-QoS as before, 1 QoS,
     // 2 QoS + the iOS 27 envelope, default 2). We then originate a Block Ack

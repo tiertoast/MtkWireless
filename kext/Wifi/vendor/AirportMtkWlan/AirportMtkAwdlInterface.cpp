@@ -35,6 +35,7 @@ void AirportMtkAwdlInterface::invalidateDataRxAdmission()
 void AirportMtkAwdlInterface::resetDataPeers()
 {
     invalidateDataRxAdmission(); dataPeers.reset();
+    rxReorderReset();
     mdnsQueryAt=0; mdnsQueryChannel=0;
     idleCapPeerTxAt=0;
     bzero(lastDataPeer,sizeof(lastDataPeer)); lastDataPeerAt=0;
@@ -848,6 +849,7 @@ void AirportMtkAwdlInterface::stopInGate(IOService *provider)
 void AirportMtkAwdlInterface::free()
 {
     shutdown(); releaseDataPath(); OSSafeReleaseNULL(timer);
+    rxReorderReset();
     neighbors.release();
     if(nativeBaseInitialized) super::free();
     else {
@@ -1332,6 +1334,23 @@ static uint32_t awdlAddbaRetryUS()
         if(!PE_parse_boot_argn("amtk_awdl_addba_retry_us",&v,sizeof(v))) v=500000;
         if(v<0) v=0;
         if(v>2000000) v=2000000;
+        value=v;
+    }
+    return static_cast<uint32_t>(value);
+}
+
+// MtkWireless RA80G: how long the RX Block Ack reorder buffer waits for a
+// missing MPDU before giving up on it (mac80211/mt76 use 100 ms).
+// boot-arg amtk_awdl_rx_reorder_us, default 100 ms, 0 = no reordering
+// (as before), at most 500 ms.
+static uint32_t awdlRxReorderUS()
+{
+    static int value=-1;
+    if(value<0) {
+        int v=100000;
+        if(!PE_parse_boot_argn("amtk_awdl_rx_reorder_us",&v,sizeof(v))) v=100000;
+        if(v<0) v=0;
+        if(v>500000) v=500000;
         value=v;
     }
     return static_cast<uint32_t>(value);
@@ -2015,6 +2034,19 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLADDBARetryGaveUp",addbaRetryGaveUp,64);
     setProperty("MTKAWDLADDBARetryMaxUS",addbaRetryMaxUS,64);
     setProperty("MTKAWDLADDBARetryBudgetUS",static_cast<uint64_t>(awdlAddbaRetryUS()),32);
+    setProperty("MTKAWDLRxReorderTimeoutUS",static_cast<uint64_t>(awdlRxReorderUS()),32);
+    setProperty("MTKAWDLRxReorderSessions",rxReorderSessions,64);
+    setProperty("MTKAWDLRxReorderInOrder",rxReorderInOrder,64);
+    setProperty("MTKAWDLRxReorderBuffered",rxReorderBuffered,64);
+    setProperty("MTKAWDLRxReorderReleased",rxReorderReleased,64);
+    setProperty("MTKAWDLRxReorderTimedOut",rxReorderTimedOut,64);
+    setProperty("MTKAWDLRxReorderHolesSkipped",rxReorderHolesSkipped,64);
+    setProperty("MTKAWDLRxReorderWindowSkipped",rxReorderWindowSkipped,64);
+    setProperty("MTKAWDLRxReorderLate",rxReorderLate,64);
+    setProperty("MTKAWDLRxReorderDuplicate",rxReorderDuplicate,64);
+    setProperty("MTKAWDLRxReorderResync",rxReorderResync,64);
+    setProperty("MTKAWDLRxReorderAllocFailed",rxReorderAllocFailed,64);
+    setProperty("MTKAWDLRxReorderMaxHeldUS",rxReorderMaxHeldUS,64);
     setProperty("MTKAWDLADDBAQueued",addbaQueued,64);
     setProperty("MTKAWDLADDBAAccepted",addbaAccepted,64);
     setProperty("MTKAWDLADDBASubmitted",addbaSubmitted,64);
@@ -2057,6 +2089,7 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLDataRxDecoded",dataRxDecoded,64);
     setProperty("MTKAWDLDataRxDuplicate",dataRxDuplicate,64);
     setProperty("MTKAWDLDataRxTooOld",dataRxTooOld,64);
+    setProperty("MTKAWDLDataRxOutOfOrder",dataRxOutOfOrder,64);
     unsigned narrowStreams=0, wideStreams=0;
     for(const auto &peer:dataPeers.entries) for(const auto &window:peer.windows) {
         if(window.active && window.sequenceBits==12) ++narrowStreams;
@@ -2388,6 +2421,10 @@ void AirportMtkAwdlInterface::serviceInGate()
     // for the peer's channel. Accept only once the firmware recipient session
     // exists on the peer's station (aggregation is the receive throughput
     // limit); otherwise decline as before. A DELBA ends that session.
+    // RA80G: give up on MPDUs the peer did not retransmit in time.
+    rxReorderFlush(now);
+    if(stopping || !enabled) return;
+    now=awdlNow();
     for(auto &pending:addbaPending) {
         if(!pending.valid) continue;
         pending.valid=false;
@@ -2407,6 +2444,9 @@ void AirportMtkAwdlInterface::serviceInGate()
                 hal->awdlRxBlockAck(peer,tid,0,0,false);
                 if(stopping || !enabled) return;
                 now=awdlNow();
+                rxReorderStop(peer,tid,now);
+                if(stopping || !enabled) return;
+                now=awdlNow();
             }
             continue;
         }
@@ -2424,6 +2464,9 @@ void AirportMtkAwdlInterface::serviceInGate()
                 size=mtkawdl::buildAddbaAccept(state,request,sizeof(request),window,frame,sizeof(frame));
                 if(size) {
                     ++addbaAccepted;
+                    rxReorderStart(peer,tid,ssn,now);
+                    if(stopping || !enabled) return;
+                    now=awdlNow();
                     if(retried) {
                         ++addbaRetryAccepted;
                         if(waited>addbaRetryMaxUS) addbaRetryMaxUS=waited;
@@ -3211,6 +3254,11 @@ void AirportMtkAwdlInterface::recordDataRx(const uint8_t *f,const mtkawdl::DataV
         uint16_t back=(previous-view.sequence)&sequenceMask;
         sample.result=back<64 ? 2 : 3;
         if(back<64) ++dataRxDuplicate; else ++dataRxTooOld;
+    } else {
+        // RA80G: an accepted MSDU behind the newest one reached the stack
+        // out of order (QUIC/TCP count that as loss).
+        uint16_t back=(previous-view.sequence)&sequenceMask;
+        if(back && back<64) ++dataRxOutOfOrder;
     }
     memcpy(sample.source,view.source,6); memcpy(sample.destination,view.destination,6);
     memcpy(sample.header,f,sizeof(sample.header));
@@ -3230,6 +3278,169 @@ void AirportMtkAwdlInterface::recordInvalidDataRx(const uint8_t *f,size_t n,
     size_t length=n<sizeof(sample.prefix) ? n : sizeof(sample.prefix);
     sample.prefixLength=length;
     memcpy(sample.prefix,f,length);
+}
+
+// MtkWireless RA80G: RX Block Ack reorder buffer, per peer and TID, keyed by
+// the 802.11 MPDU sequence (mac80211 ieee80211_sta_manage_reorder_buf, mt76
+// agg-rx.c). Only sessions we accepted with ADDBA are reordered; in-order
+// frames pass straight through, only frames after a gap are copied. A frame
+// leaves the buffer through receive() again, with rxReorderBypass set, so
+// replay/A-MSDU/native delivery stay exactly the existing path. Every slot
+// is detached and head advanced BEFORE delivery, so nested RX or a reset
+// from a native callback sees a consistent buffer.
+void AirportMtkAwdlInterface::rxReorderRelease(RxReorder &r,uint64_t now)
+{
+    while(r.active && r.stored) {
+        RxReorderSlot &s=r.slots[r.head&63];
+        if(!s.frame) break;
+        uint8_t *frame=s.frame; uint32_t length=s.length;
+        uint8_t channel=s.channel; int8_t rssi=s.rssi;
+        uint64_t held=now>s.received ? now-s.received : 0;
+        s.frame=nullptr; --r.stored; r.head=(r.head+1)&0xfff;
+        ++rxReorderReleased;
+        if(held>rxReorderMaxHeldUS) rxReorderMaxHeldUS=held;
+        --dataRxFrames;  // receive() counts it again
+        rxReorderBypass=true;
+        receive(this,frame,length,channel,rssi);
+        rxReorderBypass=false;
+        IOFree(frame,length);
+    }
+}
+
+// Deliver everything held, in sequence order, skipping the gaps.
+void AirportMtkAwdlInterface::rxReorderDrain(RxReorder &r,uint64_t now)
+{
+    for(unsigned guard=0;r.active && r.stored && guard<64;++guard) {
+        unsigned k=0;
+        while(k<64 && !r.slots[(r.head+k)&63].frame) ++k;
+        if(k>=64) break;
+        rxReorderHolesSkipped+=k;
+        r.head=(r.head+k)&0xfff;
+        rxReorderRelease(r,now);
+    }
+}
+
+void AirportMtkAwdlInterface::rxReorderFlush(uint64_t now)
+{
+    const uint64_t timeout=awdlRxReorderUS();
+    for(auto &r:rxReorder) {
+        for(unsigned guard=0;r.active && r.stored && guard<64;++guard) {
+            unsigned k=0;
+            while(k<64 && !r.slots[(r.head+k)&63].frame) ++k;
+            if(k>=64) break;
+            if(k) {
+                if(now<r.slots[(r.head+k)&63].received+timeout) break;
+                // The peer gave up on (or never sent) the missing MPDUs.
+                rxReorderHolesSkipped+=k; ++rxReorderTimedOut;
+                r.head=(r.head+k)&0xfff;
+            }
+            rxReorderRelease(r,now);
+        }
+    }
+}
+
+void AirportMtkAwdlInterface::rxReorderReset()
+{
+    for(auto &r:rxReorder) {
+        for(auto &s:r.slots) if(s.frame) { IOFree(s.frame,s.length); s.frame=nullptr; }
+        bzero(&r,sizeof(r));
+    }
+    rxReorderBypass=false;
+}
+
+void AirportMtkAwdlInterface::rxReorderStart(const uint8_t *peer,uint8_t tid,uint16_t ssn,uint64_t now)
+{
+    if(!awdlRxReorderUS() || tid>=8) return;
+    RxReorder *match=nullptr,*unused=nullptr,*oldest=nullptr;
+    for(auto &r:rxReorder) {
+        if(r.active && r.tid==tid && !memcmp(r.peer,peer,6)) { match=&r; break; }
+        if(!r.active) { if(!unused) unused=&r; }
+        else if(!oldest || r.lastRx<oldest->lastRx) oldest=&r;
+    }
+    RxReorder *r=match ? match : unused ? unused : oldest;
+    if(!r) return;
+    // A renewed or evicted session hands over what it holds, in order.
+    if(r->active) rxReorderDrain(*r,now);
+    for(auto &s:r->slots) if(s.frame) { IOFree(s.frame,s.length); s.frame=nullptr; }
+    bzero(r,sizeof(*r));
+    memcpy(r->peer,peer,6); r->tid=tid;
+    r->head=ssn&0xfff; r->started=true; r->lastRx=now; r->active=true;
+    ++rxReorderSessions;
+}
+
+void AirportMtkAwdlInterface::rxReorderStop(const uint8_t *peer,uint8_t tid,uint64_t now)
+{
+    for(auto &r:rxReorder) {
+        if(!r.active || r.tid!=tid || memcmp(r.peer,peer,6)) continue;
+        rxReorderDrain(r,now);
+        for(auto &s:r.slots) if(s.frame) { IOFree(s.frame,s.length); s.frame=nullptr; }
+        bzero(&r,sizeof(r));
+    }
+}
+
+// Returns true when the frame was consumed here (buffered, delivered in
+// order with what it unblocked, or a duplicate of a held frame). false: the
+// caller delivers it now, as without reordering.
+bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t channel,int8_t rssi,uint64_t now)
+{
+    if(!awdlRxReorderUS() || n<26 || n>16384) return false;
+    // QoS data, no DS bits, not fragmented, unicast to us.
+    if(f[0]!=0x88 || (f[1]&0x07) || (f[22]&0x0f)) return false;
+    if((f[4]&1) || memcmp(f+4,state.mac,6)) return false;
+    const uint8_t tid=f[24]&0x0f;
+    if(tid>=8) return false;
+    RxReorder *r=nullptr;
+    for(auto &x:rxReorder) if(x.active && x.tid==tid && !memcmp(x.peer,f+10,6)) { r=&x; break; }
+    if(!r) return false;
+    const uint16_t seq=mtkawdl::le16(f+22)>>4;
+    // After a long silence the sender's sequence is unrelated to ours.
+    if(!r->stored && r->lastRx && now>r->lastRx && now-r->lastRx>1000000) r->started=false;
+    r->lastRx=now;
+    if(!r->started) { r->started=true; r->head=seq; }
+    uint16_t ahead=(seq-r->head)&0xfff;
+    if(ahead>=2048) {
+        uint16_t behind=(r->head-seq)&0xfff;
+        // Already released or given up on: the MSDU replay window decides.
+        if(behind<=64) { ++rxReorderLate; return false; }
+        // Far behind: the sender restarted its sequence.
+        ++rxReorderResync;
+        rxReorderDrain(*r,now);
+        if(!r->active) return false;
+        r->head=seq; ahead=0;
+    } else if(ahead>=64) {
+        // Beyond the window: slide it so seq becomes its last position,
+        // releasing held frames and skipping gaps on the way.
+        const uint16_t target=(seq-63)&0xfff;
+        for(unsigned guard=0;r->active && guard<4096;++guard) {
+            uint16_t left=(target-r->head)&0xfff;
+            if(!left || left>=2048) break;
+            if(r->slots[r->head&63].frame) rxReorderRelease(*r,now);
+            else { ++rxReorderWindowSkipped; r->head=(r->head+1)&0xfff; }
+        }
+        if(!r->active) return false;
+        ahead=(seq-r->head)&0xfff;
+        if(ahead>=64) return false;
+    }
+    RxReorderSlot &s=r->slots[seq&63];
+    if(!ahead && !s.frame) {
+        ++rxReorderInOrder;
+        r->head=(seq+1)&0xfff;
+        if(!r->stored) return false;  // nothing waits on it: fast path
+        // Deliver this one first, then the run it completes.
+        --dataRxFrames;
+        rxReorderBypass=true;
+        receive(this,f,n,channel,rssi);
+        rxReorderBypass=false;
+        rxReorderRelease(*r,awdlNow());
+        return true;
+    }
+    if(s.frame) { ++rxReorderDuplicate; return true; }
+    uint8_t *copy=static_cast<uint8_t *>(IOMalloc(n));
+    if(!copy) { ++rxReorderAllocFailed; return false; }
+    memcpy(copy,f,n);
+    s.frame=copy; s.length=static_cast<uint32_t>(n); s.received=now; s.channel=channel; s.rssi=rssi;
+    ++r->stored; ++rxReorderBuffered;
+    return true;
 }
 
 // MtkWireless: IO80211VirtualInterface::allocBpfResources (setInterfaceEnable)
@@ -3384,6 +3595,12 @@ bool AirportMtkAwdlInterface::receive(void *context,const uint8_t *f,size_t n,ui
         self->recordInvalidDataRx(f,n,now,channel,rssi);
 #endif
         return true;
+    }
+    {
+        // RA80G: frames released by the reorder buffer come back here once,
+        // with the bypass set; nested RX from native callbacks is reordered.
+        bool bypass=self->rxReorderBypass; self->rxReorderBypass=false;
+        if(!bypass && self->rxReorderInput(f,n,channel,rssi,now)) return true;
     }
     int peer=self->dataPeers.find(f+10,now);
     if(peer<0) { ++self->dataRxUnknownPeer; return true; }

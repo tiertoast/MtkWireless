@@ -46,6 +46,9 @@ struct AirportMtkAwdlInterface {
     // Recipient DELBAs and ADDBA responses belong to the TX Block Ack path.
     unsigned txBaHandled=0;
     void handleTxBlockAckFrame(const uint8_t *,uint64_t){++txBaHandled;}
+    // RA80G: the recipient DELBA also ends the reorder buffer session.
+    unsigned reorderStops=0;
+    void rxReorderStop(const uint8_t *,uint8_t,uint64_t){++reorderStops;}
 ''' + pending + r'''
     AirportMtkAwdlInterface(){
         const uint8_t own[6]={2,1,2,3,4,5};state.init(own,100);boundary.stopping=&stopping;

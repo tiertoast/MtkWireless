@@ -62,7 +62,7 @@ INTERFACE_GROUPS = {
     "admission": "invalidateDataRxAdmission resetDataPeers observeDataPeer cacheDataPeer trafficDataPeer programDataPeer",
     "start_resources": "start startGated startInGate createDataPath releaseDataPath releaseDataPathGated releaseDataPathInGate getTxSubQueue getTxCompQueue getRxCompQueue getTxPacketPool getRxPacketPool",
     "bsd_datapath": "getHardwareAssists setHardwareAssists publishBSDOffloadState prepareBSDInterface enable enableGated enableInGate disable disableGated disableInGate dataPathGated enableDatapath disableDatapath setDataPathEnabled submitNative drainCompletions inputNative",
-    "canonical_origin": "admitDataRx inputCanonicalView deliverNativeView inputNativeView",
+    "canonical_origin": "admitDataRx inputCanonicalView deliverNativeView inputNativeView rxReorderRelease rxReorderDrain rxReorderFlush rxReorderReset rxReorderStart rxReorderStop rxReorderInput",
     "init_teardown": "initWithController setBSDInterface getHardwareAddress getSelfMacAddr isChipInterfaceReady shutdown shutdownGated shutdownInGate stop stopGated stopInGate free",
     "public_controls": "setMacAddress macAddressGated setMacAddressInGate setInterfaceEnable interfaceEnableGated setInterfaceEnableInGate setLinkState linkStateGated setLinkStateInGate setSync syncGated awdlSystemReady cancelSyncEnable syncEnableCurrent scheduleSyncEnable publishSyncStatus continueSyncEnable serviceSyncEnable setSyncInGate finishAvailabilityWindowForDisable",
     "timer_polling_windows": "makeFrame buildAmsdu txBaSlot convertQos serviceTxBlockAck handleTxBlockAckFrame output outputGated outputInGate tick service drainTxStatus notifyAvailabilityWindowStart notifyAvailabilityWindowEnd publishRocDiagnostics publishCacheDiagnostics updateNeighbors publishScheduler liveGrantServesNext serviceClockReacquisition mdnsReplyUsesQueryChannel updateVht80Channels serviceInGate receive",
@@ -400,6 +400,9 @@ mbuf_t mbuf_next(mbuf_t) { return nullptr; }
 size_t mbuf_len(mbuf_t p) { return p->bytes.size(); }
 size_t mbuf_maxlen(mbuf_t p) { return p->bytes.size(); }
 void mbuf_freem(mbuf_t p) { delete p; }
+// RA80G reorder buffer copies; ASan checks the pairing.
+static void *IOMalloc(size_t n) { return ::operator new(n); }
+static void IOFree(void *p,size_t) { ::operator delete(p); }
 void *mbuf_data(mbuf_t p) { return p->bytes.data(); }
 size_t mbuf_pkthdr_len(mbuf_t p) { return p->bytes.size(); }
 unsigned mbuf_flags(mbuf_t p) { return p->flags; }
@@ -1266,7 +1269,7 @@ PACKED_TEST_SUFFIX = r'''
 
 def generate(ex: Extractor) -> str:
     names = [n for group in INTERFACE_GROUPS.values() for n in group.split()]
-    if len(names) != len(set(names)) or len(names) > 125:
+    if len(names) != len(set(names)) or len(names) > 135:
         raise ValueError("invalid extraction inventory")
     header = ex.text(INTERFACE_HEADER)
     public = header[header.index("public:") + len("public:"):header.index("private:")]
@@ -1323,7 +1326,7 @@ def generate(ex: Extractor) -> str:
     text += "void AirportMtkAwdlInterface::resumeSkywalk() {}\n"
     for helper in ["awdlTickUS", "awdlScheduleService", "peerScheduleKnown", "awdlAmsduMode", "awdlAmsduEnabled",
                    "awdlPeerGateMode", "awdlPeerGateSlackUS", "awdlRenewStationOnNoPeer", "amsduZero", "amsduWrite",
-                   "awdlQosMode", "awdlTxBaEnabled", "awdlAddbaRetryUS"]:
+                   "awdlQosMode", "awdlTxBaEnabled", "awdlAddbaRetryUS", "awdlRxReorderUS"]:
         text += ex.function(INTERFACE, helper)
     for name in names:
         text += ex.function(INTERFACE, "AirportMtkAwdlInterface::" + name)
