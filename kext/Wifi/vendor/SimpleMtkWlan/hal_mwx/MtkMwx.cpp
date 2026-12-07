@@ -11270,6 +11270,8 @@ static uint8_t mwx_awdl_center80(mwx_softc *sc,uint8_t channel)
 
 static uint8_t mwx_awdl_scc_center80(mwx_softc *sc,uint8_t channel);
 static bool mwx_awdl_scc_wide_rx_enabled();
+static uint8_t mwx_awdl_ap_center80(mwx_softc *sc,uint8_t channel);
+static int mwx_awdl_ra_bw();
 
 // Same primary-to-bit mapping as the Rust action-frame codec.
 static uint8_t mwx_awdl_vht80_bit(uint8_t channel)
@@ -11292,6 +11294,13 @@ uint8_t MtkMwx::awdlVht80Channels(const uint8_t *peer,uint8_t peerChannels)
             if(!(peerChannels&bit)) continue;
             if(mwx_awdl_center80(com,channel)) channels|=bit;
             else if(mwx_awdl_scc_center80(com,channel)) { channels|=bit; sccOnly|=bit; }
+            // MtkWireless (RA80): with the AWDL BSS at 80 MHz on the SCC
+            // channel, firmware RA receives and sends VHT80; announce it so
+            // peers send us 80 MHz too (2026-12-07: iPhone 7 sent 20 MHz,
+            // 11.7 MB/s; Arxusion announcing 80 MHz got 34.7 MB/s from it).
+            else if(mwx_awdl_ra_bw()>=80 && !com->sc_awdl_ra80_off && !com->sc_awdl_ra_off &&
+                    com->sc_awdl_rlm_channel==channel && com->sc_awdl_rlm_bw==CMD_CBW_80MHZ &&
+                    mwx_awdl_ap_center80(com,channel)) { channels|=bit; sccOnly|=bit; }
         }
     }
     com->sc_awdl_peer_wide_channels=channels;
@@ -11524,15 +11533,20 @@ static bool mwx_awdl_scc_wide_enabled()
 }
 
 // Advertise our VHT80 schedule for the SCC primary (lets the peer send us
-// 80 MHz PPDUs). Off by default: with it on (2026-11-30, 299f77a) iPhone->Mac
-// slowed from 1-7 s to 4-18 s per 6 MB with MTKAWDLRxVHT80Data 0, while our
-// own VHT80 TX was ACKed without it. Boot-arg amtk_awdl_scc_wide_rx=1 on.
+// 80 MHz PPDUs). Was off: with it on (2026-11-30, 299f77a, fixed-rate TX)
+// iPhone 17 Pro->Mac slowed; that iPhone sends HE80 regardless, and the slow
+// regime is also seen without the announcement (RA80B, 2026-12-07). On by
+// default since RA80C so 20 MHz senders (iPhone 7) move to 80 MHz.
+// Boot-arg amtk_awdl_scc_wide_rx=0 off.
+#ifndef MWX_AWDL_SCC_WIDE_RX_DEFAULT
+#define MWX_AWDL_SCC_WIDE_RX_DEFAULT 1
+#endif
 static bool mwx_awdl_scc_wide_rx_enabled()
 {
     static int enabled=-1;
     if(enabled<0) {
-        int value=0;
-        if(!PE_parse_boot_argn("amtk_awdl_scc_wide_rx",&value,sizeof(value))) value=0;
+        int value=MWX_AWDL_SCC_WIDE_RX_DEFAULT;
+        if(!PE_parse_boot_argn("amtk_awdl_scc_wide_rx",&value,sizeof(value))) value=MWX_AWDL_SCC_WIDE_RX_DEFAULT;
         enabled=value!=0;
     }
     return enabled;
