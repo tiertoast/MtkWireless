@@ -436,6 +436,7 @@ unsigned AirportMtkAwdlInterface::submitNative(OSObject *target,IOSkywalkTxSubmi
             auto bytes=static_cast<const uint8_t *>(packet->getDataVirtualAddress());
             mbuf_t frame=bytes ? self->makeFrame(bytes+offset,length) : NULL;
             if(frame) accepted=self->output(frame)==kIOReturnOutputSuccess;
+            if(accepted) self->dpNoteTx(bytes+offset,length);
         }
         if(accepted) ++self->nativeTx; else ++self->nativeDrops;
         // Completion must run after submission returns: native submission
@@ -538,7 +539,7 @@ void AirportMtkAwdlInterface::inputNative(const uint8_t *bytes,size_t length)
     memcpy(destination,bytes,length);
     IOReturn status=rxComplete->enqueuePackets(&packet,1,0);
     if(status!=kIOReturnSuccess) { rxPool->deallocatePacket(packet); ++nativeDrops; }
-    else ++nativeRx; // published by publishScheduler (1 Hz), not per packet
+    else { ++nativeRx; dpNoteRx(bytes+6,bytes,length); } // published at 1 Hz
     // Successful RX enqueue disposes the wrapper and transfers the packet
     // handle to networking. No release/deallocation after that transfer.
 }
@@ -666,6 +667,7 @@ bool AirportMtkAwdlInterface::deliverNativeView(NativeRxAllocation &allocation,
     IOReturn status=allocation.queue->enqueuePackets(&packet,1,0);
     if(status!=kIOReturnSuccess) { ++nativeDrops; return false; }
     allocation.packet=NULL; ++nativeRx;
+    dpNoteRx(view.source,view.destination,length);
     return true;
 }
 
@@ -850,6 +852,7 @@ void AirportMtkAwdlInterface::free()
 {
     shutdown(); releaseDataPath(); OSSafeReleaseNULL(timer);
     rxReorderReset();
+    if(dpStats) { IOFree(dpStats,kDpStatsSize); dpStats=nullptr; }
     neighbors.release();
     if(nativeBaseInitialized) super::free();
     else {
@@ -1354,6 +1357,143 @@ static uint32_t awdlRxReorderUS()
         value=v;
     }
     return static_cast<uint32_t>(value);
+}
+
+// MtkWireless RA80I: report AWDL data activity to IO80211 (driver data path).
+// IO80211PeerManager counts packets and stamps link activity only inside its
+// own inputPacket/TX queue, which the native Skywalk path never enters. Tahoe
+// 25G (IO80211Family, disassembled): with card capability byte 17 bit 6,
+// IO80211Peer::getLastRxUnicastLinkActivity / getLastQueuePacket and
+// IO80211PeerManager::getLastUnicast{Rx,Tx}LinkActivity call the interface's
+// getLastRxUnicastLinkActivityTime / getLastQueuePacketTime /
+// getLast{Rx,Tx}TimeStamp (mach_absolute_time); the base versions return 0 or
+// kIOReturnUnsupported. IO80211SkywalkInterface::updateInterfaceDataStats
+// copies cumulative counters into the peer manager through
+// updateLocalCounters: +0x08 TX packets (pm 0x7b0, Data mode "Tx"), +0x10 TX
+// bytes, +0x18 RX packets (pm 0x79c, Data mode "Rx", MonitorTimer "I"), +0x20
+// RX bytes, +0x38 TX BE, +0xe8 RX BE. 2026-12-07 log: the iPhone was cached
+// for 3 s, then "Cache REMOVAL ... pkts:0 rxu:281972ms ... Due to Inactivity"
+// in the middle of a 13 MB/s transfer; cached:0 kept "AWDL enabled with no
+// data connection" and awdld in Low Power. boot-arg amtk_awdl_dpstats=0
+// restores RA80H (no capability bit, base getters, no pushes).
+extern "C" IOReturn mtkUpdateInterfaceDataStats(IO80211SkywalkInterface *,void *)
+    __asm__("__ZN23IO80211SkywalkInterface24updateInterfaceDataStatsEP36apple80211_data_path_interface_stats");
+
+bool AirportMtkAwdlInterface::dataPathStatsEnabled()
+{
+    static int value=-1;
+    if(value<0) {
+        int v=1;
+        if(!PE_parse_boot_argn("amtk_awdl_dpstats",&v,sizeof(v))) v=1;
+        value=v!=0;
+    }
+    return value;
+}
+
+uint64_t AirportMtkAwdlInterface::dpKey(const uint8_t *mac)
+{
+    uint64_t key=0;
+    for(unsigned i=0;i<6;++i) key=key<<8|mac[i];
+    return key|1ULL<<48; // never 0, so an empty slot never matches
+}
+
+AirportMtkAwdlInterface::DpPeer *AirportMtkAwdlInterface::dpPeer(const uint8_t *mac,bool create)
+{
+    const uint64_t key=dpKey(mac);
+    DpPeer *empty=nullptr,*oldest=nullptr; uint64_t oldestAt=UINT64_MAX;
+    for(DpPeer &p:dpPeers) {
+        uint64_t k=__atomic_load_n(&p.key,__ATOMIC_RELAXED);
+        if(k==key) return &p;
+        if(!create) continue;
+        if(!k) { if(!empty) empty=&p; continue; }
+        uint64_t at=__atomic_load_n(&p.lastRx,__ATOMIC_RELAXED);
+        uint64_t q=__atomic_load_n(&p.lastQueued,__ATOMIC_RELAXED);
+        if(q>at) at=q;
+        if(at<oldestAt) { oldestAt=at; oldest=&p; }
+    }
+    if(!create) return nullptr;
+    DpPeer *slot=empty ? empty : oldest;
+    if(!slot) return nullptr;
+    if(!empty) ++dpPeerEvictions;
+    // A concurrent reader may see the new key with the old times for one
+    // query; both are recent activity of some peer, never garbage.
+    __atomic_store_n(&slot->lastRx,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&slot->lastQueued,0,__ATOMIC_RELAXED);
+    __atomic_store_n(&slot->key,key,__ATOMIC_RELEASE);
+    return slot;
+}
+
+void AirportMtkAwdlInterface::dpNoteRx(const uint8_t *source,const uint8_t *destination,size_t length)
+{
+    ++dpRxPackets; dpRxBytes+=length;
+    if(!dataPathStatsEnabled() || (destination[0]&1) || (source[0]&1)) return;
+    const uint64_t now=mach_absolute_time();
+    __atomic_store_n(&dpLastRx,now,__ATOMIC_RELAXED);
+    if(DpPeer *p=dpPeer(source,true)) __atomic_store_n(&p->lastRx,now,__ATOMIC_RELAXED);
+}
+
+void AirportMtkAwdlInterface::dpNoteTx(const uint8_t *destination,size_t length)
+{
+    ++dpTxPackets; dpTxBytes+=length;
+    if(!dataPathStatsEnabled() || (destination[0]&1)) return;
+    const uint64_t now=mach_absolute_time();
+    __atomic_store_n(&dpLastTx,now,__ATOMIC_RELAXED);
+    if(DpPeer *p=dpPeer(destination,true)) __atomic_store_n(&p->lastQueued,now,__ATOMIC_RELAXED);
+}
+
+void AirportMtkAwdlInterface::dpPush()
+{
+    if(!dataPathStatsEnabled() || !enabled || stopping || !nativeBaseInitialized) return;
+    if(!dpStats) {
+        dpStats=IOMallocZero(kDpStatsSize);
+        if(!dpStats) { ++dpPushFailed; return; }
+    }
+    auto *b=static_cast<uint8_t *>(dpStats);
+    bzero(b,kDpStatsSize); // latency bins and every other field stay 0
+    auto put=[b](size_t at,uint64_t v){ memcpy(b+at,&v,sizeof(v)); };
+    put(0x08,dpTxPackets); put(0x10,dpTxBytes);
+    put(0x18,dpRxPackets); put(0x20,dpRxBytes);
+    put(0x38,dpTxPackets); put(0xe8,dpRxPackets); // all traffic as BE
+    IOReturn status=mtkUpdateInterfaceDataStats(this,b);
+    if(status==kIOReturnSuccess) ++dpPushes; else ++dpPushFailed;
+}
+
+UInt64 AirportMtkAwdlInterface::getLastQueuePacketTime(ether_addr *mac)
+{
+    if(!dataPathStatsEnabled() || !mac) return 0;
+    __atomic_add_fetch(&dpQueryQueued,1,__ATOMIC_RELAXED);
+    DpPeer *p=dpPeer(reinterpret_cast<const uint8_t *>(mac),false);
+    uint64_t at=p ? __atomic_load_n(&p->lastQueued,__ATOMIC_RELAXED) : 0;
+    if(at) __atomic_add_fetch(&dpQueryQueuedHit,1,__ATOMIC_RELAXED);
+    return at;
+}
+
+UInt64 AirportMtkAwdlInterface::getLastRxUnicastLinkActivityTime(ether_addr *mac)
+{
+    if(!dataPathStatsEnabled() || !mac) return 0;
+    __atomic_add_fetch(&dpQueryRx,1,__ATOMIC_RELAXED);
+    DpPeer *p=dpPeer(reinterpret_cast<const uint8_t *>(mac),false);
+    uint64_t at=p ? __atomic_load_n(&p->lastRx,__ATOMIC_RELAXED) : 0;
+    if(at) __atomic_add_fetch(&dpQueryRxHit,1,__ATOMIC_RELAXED);
+    return at;
+}
+
+IOReturn AirportMtkAwdlInterface::getLastTxTimeStamp(unsigned long long &at)
+{
+    if(!dataPathStatsEnabled()) return kIOReturnUnsupported;
+    __atomic_add_fetch(&dpQueryIfTx,1,__ATOMIC_RELAXED);
+    uint64_t value=__atomic_load_n(&dpLastTx,__ATOMIC_RELAXED);
+    if(!value) return kIOReturnNotFound; // keep IO80211's own value
+    at=value; return kIOReturnSuccess;
+}
+
+IOReturn AirportMtkAwdlInterface::getLastRxTimeStamp(unsigned long long &at)
+{
+    if(!dataPathStatsEnabled()) return kIOReturnUnsupported;
+    __atomic_add_fetch(&dpQueryIfRx,1,__ATOMIC_RELAXED);
+    uint64_t value=__atomic_load_n(&dpLastRx,__ATOMIC_RELAXED);
+    if(!value) return kIOReturnNotFound;
+    at=value; return kIOReturnSuccess;
 }
 
 // Preserve the original millisecond timer path for the rollback setting.
@@ -1994,6 +2134,17 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     hal->awdlPublishDiagnostics();
     setProperty("MTKAWDLNativeRxPackets",nativeRx,64);
     setProperty("MTKAWDLNativeDroppedPackets",nativeDrops,64);
+    dpPush();
+    setProperty("MTKAWDLDpStatsEnabled",dataPathStatsEnabled());
+    setProperty("MTKAWDLDpStatsPushes",dpPushes,64);
+    setProperty("MTKAWDLDpStatsPushFailed",dpPushFailed,64);
+    setProperty("MTKAWDLDpStatsPeerEvictions",dpPeerEvictions,64);
+    setProperty("MTKAWDLDpQueryRx",__atomic_load_n(&dpQueryRx,__ATOMIC_RELAXED),64);
+    setProperty("MTKAWDLDpQueryRxHit",__atomic_load_n(&dpQueryRxHit,__ATOMIC_RELAXED),64);
+    setProperty("MTKAWDLDpQueryQueued",__atomic_load_n(&dpQueryQueued,__ATOMIC_RELAXED),64);
+    setProperty("MTKAWDLDpQueryQueuedHit",__atomic_load_n(&dpQueryQueuedHit,__ATOMIC_RELAXED),64);
+    setProperty("MTKAWDLDpQueryIfTx",__atomic_load_n(&dpQueryIfTx,__ATOMIC_RELAXED),64);
+    setProperty("MTKAWDLDpQueryIfRx",__atomic_load_n(&dpQueryIfRx,__ATOMIC_RELAXED),64);
     publishBSDOffloadState(getBSDInterface());
     setProperty("MTKAWDLDataTxSubmitted",dataTxSubmitted,64);
     setProperty("MTKAWDLDataTxFailed",dataTxFailed,64);

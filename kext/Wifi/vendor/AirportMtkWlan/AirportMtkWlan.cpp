@@ -973,6 +973,11 @@ getCARD_CAPABILITIES(OSObject *object,
 #ifdef MTK_NATIVE_AWDL
     if (awdlExperimental && AirportMtkAwdlInterface::nativeDataPathAvailable())
         cd->capabilities[4] |= 0x01;
+    // RA80I: driver data path. IO80211 (Tahoe 25G) then asks the interface
+    // for AWDL link-activity timestamps instead of reading its own, which
+    // the native Skywalk path never updates. See dataPathStatsEnabled().
+    if ((cd->capabilities[4] & 0x01) && AirportMtkAwdlInterface::dataPathStatsEnabled())
+        cd->capabilities[17] |= 0x40;
 #endif
     // Tahoe configureValidAWDLChannels reads capability bit 29 for dual band.
     // A single radio can support both bands; this does not advertise RSDB.

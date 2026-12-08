@@ -184,15 +184,18 @@ private: virtual void _abi_0df8() __asm__("__ZN23IO80211SkywalkInterface10detach
 private: virtual void _abi_0e00() __asm__("__ZN23IO80211SkywalkInterface21setDebugTrafficReportEb"); public:
 private: virtual void _abi_0e08() __asm__("__ZN23IO80211SkywalkInterface25getDataPathInterfaceStatsEP36apple80211_data_path_interface_stats"); public:
 private: virtual void _abi_0e10() __asm__("__ZN23IO80211SkywalkInterface20getDataPathPeerStatsEP31apple80211_data_path_peer_stats"); public:
-private: virtual void _abi_0e18() __asm__("__ZN23IO80211SkywalkInterface22getLastQueuePacketTimeEP10ether_addr"); public:
-private: virtual void _abi_0e20() __asm__("__ZN23IO80211SkywalkInterface32getLastRxUnicastLinkActivityTimeEP10ether_addr"); public:
+    // MtkWireless: real signatures (Tahoe 25G IO80211Family). With card
+    // capability byte 17 bit 6, IO80211 asks the driver for these instead of
+    // reading timestamps its own data path never wrote (driver data path).
+    virtual UInt64 getLastQueuePacketTime(ether_addr*);
+    virtual UInt64 getLastRxUnicastLinkActivityTime(ether_addr*);
 private: virtual void _abi_0e28() __asm__("__ZN23IO80211SkywalkInterface24updateInterfaceDataStatsEP36apple80211_data_path_interface_stats"); public:
 private: virtual void _abi_0e30() __asm__("__ZN23IO80211SkywalkInterface19updatePeerDataStatsEP31apple80211_data_path_peer_stats"); public:
 private: virtual void _abi_0e38() __asm__("__ZN23IO80211SkywalkInterface12logTxLatencyEPhjy"); public:
 private: virtual void _abi_0e40() __asm__("__ZN23IO80211SkywalkInterface12logRxLatencyEjy"); public:
 private: virtual void _abi_0e48() __asm__("__ZN23IO80211SkywalkInterface20getNClearTxRxLatencyEP25apple80211_latency_all_acS1_"); public:
-private: virtual void _abi_0e50() __asm__("__ZN23IO80211SkywalkInterface18getLastTxTimeStampERy"); public:
-private: virtual void _abi_0e58() __asm__("__ZN23IO80211SkywalkInterface18getLastRxTimeStampERy"); public:
+    virtual IOReturn getLastTxTimeStamp(unsigned long long&);
+    virtual IOReturn getLastRxTimeStamp(unsigned long long&);
 private: virtual void _abi_0e60() __asm__("__ZN23IO80211SkywalkInterface12syncDPSStatsEP26apple82011_postMessage_dps"); public:
 private: uint8_t _layout[0x128 - sizeof(IOSkywalkEthernetInterface)];
 public:

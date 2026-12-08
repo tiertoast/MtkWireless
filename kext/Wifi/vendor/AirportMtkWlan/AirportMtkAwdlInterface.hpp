@@ -49,6 +49,15 @@ public:
     IOReturn setInterfaceEnable(bool) override;
     bool setLinkState(IO80211LinkState, unsigned int) override;
     IOReturn reportDataPathEvents(unsigned int,void*,unsigned long,bool) override;
+    // RA80I: our native Skywalk path bypasses IO80211PeerManager::inputPacket
+    // and its TX queue, so IO80211 saw no AWDL data: it uncached the iPhone
+    // after 3 s ("Due to Inactivity") and never entered Data mode. With card
+    // capability byte 17 bit 6 it asks the driver for these timestamps.
+    static bool dataPathStatsEnabled(); // amtk_awdl_dpstats, default 1
+    UInt64 getLastQueuePacketTime(ether_addr*) override;
+    UInt64 getLastRxUnicastLinkActivityTime(ether_addr*) override;
+    IOReturn getLastTxTimeStamp(unsigned long long&) override;
+    IOReturn getLastRxTimeStamp(unsigned long long&) override;
     void publishCacheDiagnostics(); // controller watchdog gate, also when sync is off
     UInt32 output(mbuf_t);
     static bool receive(void*, const uint8_t*, size_t, uint8_t, int8_t);
@@ -305,6 +314,22 @@ private:
     IOSkywalkPacket *completions[128] = {};
     unsigned completionCount = 0;
     uint64_t nativeTx = 0, nativeRx = 0, nativeDrops = 0;
+    // RA80I driver data path stats. Written in the controller gate (RX/TX),
+    // read by IO80211 through the getters above: relaxed atomics only.
+    struct DpPeer { uint64_t key, lastRx, lastQueued; };
+    DpPeer dpPeers[8] = {};
+    uint64_t dpLastRx = 0, dpLastTx = 0; // mach_absolute_time, unicast only
+    uint64_t dpTxPackets = 0, dpTxBytes = 0, dpRxPackets = 0, dpRxBytes = 0;
+    uint64_t dpPushes = 0, dpPushFailed = 0, dpPeerEvictions = 0;
+    uint64_t dpQueryRx = 0, dpQueryRxHit = 0, dpQueryQueued = 0, dpQueryQueuedHit = 0;
+    uint64_t dpQueryIfTx = 0, dpQueryIfRx = 0;
+    void *dpStats = nullptr; // apple80211_data_path_interface_stats, kDpStatsSize
+    static constexpr size_t kDpStatsSize = 0x800;
+    static uint64_t dpKey(const uint8_t*);
+    DpPeer *dpPeer(const uint8_t*,bool create);
+    void dpNoteRx(const uint8_t *source,const uint8_t *destination,size_t);
+    void dpNoteTx(const uint8_t *destination,size_t);
+    void dpPush();
     uint64_t dataTxSubmitted = 0, dataTxFailed = 0, dataTxExpired = 0, dataTxDeferred = 0;
     // 1.0.49 diagnostics: distinguish "no ROC grant" from "peer not on this
     // channel". Both currently look like an empty service tick.

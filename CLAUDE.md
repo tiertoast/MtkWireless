@@ -149,6 +149,22 @@ scripts/test-wifi-roam.py   # WCL roaming wire formats
   removes everything when AWDL is down (no update for 5 s) or stopped.
   `amtk_awdl_ndp=0` off; ioreg `MTKAWDLNdp*`. The reporter's equivalent
   patch was verified on hardware; this implementation is not yet.
+- IO80211 AWDL data accounting (RA80I, unverified on hardware): the native
+  Skywalk RX/TX path never enters `IO80211PeerManager::inputPacket` or its TX
+  queue, so IO80211 counted nothing (`MonitorTimer awdl0: packet counts: I0
+  Q0 O0`), uncached the iPhone 3 s into a transfer ("Cache REMOVAL ... pkts:0
+  ... Due to Inactivity", 2026-12-07) and logged "AWDL enabled with no data
+  connection"; awdld stayed in Low Power. Card capability byte 17 bit 6
+  (`0xb45 & 0x40` in the controller's copy at +0xb30; bit 7 is HE) makes
+  IO80211 ask the interface: `getLastRxUnicastLinkActivityTime`,
+  `getLastQueuePacketTime` (per peer, mach_absolute_time; 0 = keep its own)
+  and `getLast{Rx,Tx}TimeStamp` (vtable 0xe20/0xe18/0xe58/0xe50, declared
+  in IO80211SkywalkInterface.h). `dpPush` calls the base
+  `updateInterfaceDataStats` at 1 Hz with cumulative counters: +0x08 TX
+  packets (peer manager 0x7b0, Data mode "Tx"), +0x10 TX bytes, +0x18 RX
+  packets (0x79c, Data mode "Rx", MonitorTimer "I"), +0x20 RX bytes, +0x38 /
+  +0xe8 BE. `amtk_awdl_dpstats=0` off; ioreg `MTKAWDLDp*`. Test:
+  `scripts/test-awdl-dpstats.py`.
 - `sudo dmesg` is useless for driver printf: system IOMemoryDescriptor
   backtrace spam overwrites the buffer within seconds. Publish diagnostics
   to ioreg.

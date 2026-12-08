@@ -63,6 +63,7 @@ INTERFACE_GROUPS = {
     "start_resources": "start startGated startInGate createDataPath releaseDataPath releaseDataPathGated releaseDataPathInGate getTxSubQueue getTxCompQueue getRxCompQueue getTxPacketPool getRxPacketPool",
     "bsd_datapath": "getHardwareAssists setHardwareAssists publishBSDOffloadState prepareBSDInterface enable enableGated enableInGate disable disableGated disableInGate dataPathGated enableDatapath disableDatapath setDataPathEnabled submitNative drainCompletions inputNative",
     "canonical_origin": "admitDataRx inputCanonicalView deliverNativeView inputNativeView rxReorderFreeSlot rxReorderRelease rxReorderDrain rxReorderFlush rxReorderReset rxReorderStart rxReorderStop rxReorderInput",
+    "dp_stats": "dataPathStatsEnabled dpKey dpPeer dpNoteRx dpNoteTx dpPush getLastQueuePacketTime getLastRxUnicastLinkActivityTime getLastTxTimeStamp getLastRxTimeStamp",
     "init_teardown": "initWithController setBSDInterface getHardwareAddress getSelfMacAddr isChipInterfaceReady shutdown shutdownGated shutdownInGate stop stopGated stopInGate free",
     "public_controls": "setMacAddress macAddressGated setMacAddressInGate setInterfaceEnable interfaceEnableGated setInterfaceEnableInGate setLinkState linkStateGated setLinkStateInGate setSync syncGated awdlSystemReady cancelSyncEnable syncEnableCurrent scheduleSyncEnable publishSyncStatus continueSyncEnable serviceSyncEnable setSyncInGate finishAvailabilityWindowForDisable",
     "timer_polling_windows": "makeFrame buildAmsdu txBaSlot convertQos serviceTxBlockAck handleTxBlockAckFrame output outputGated outputInGate tick service drainTxStatus notifyAvailabilityWindowStart notifyAvailabilityWindowEnd publishRocDiagnostics publishCacheDiagnostics updateNeighbors publishScheduler liveGrantServesNext serviceClockReacquisition mdnsReplyUsesQueryChannel updateVht80Channels serviceInGate receive",
@@ -224,7 +225,7 @@ PREAMBLE = r'''
 #define APPLE80211_ADDR_LEN 6
 #define IFNAMSIZ 16
 #define APPLE80211_VERSION 1
-using IOReturn=unsigned; using UInt=unsigned; using UInt32=uint32_t; using SInt32=int32_t;
+using IOReturn=unsigned; using UInt=unsigned; using UInt32=uint32_t; using SInt32=int32_t; using UInt64=uint64_t;
 using apple80211_wme_ac=unsigned; using AbsoluteTime=uint64_t; using IOThread=void *;
 constexpr unsigned kIOReturnSuccess=0,kIOReturnNotReady=1,kIOReturnNoMemory=2,
  kIOReturnBadArgument=3,kIOReturnUnsupported=4,kIOReturnNotFound=5,kIOReturnError=6,
@@ -403,6 +404,9 @@ void mbuf_freem(mbuf_t p) { delete p; }
 // RA80G reorder buffer copies; ASan checks the pairing.
 static void *IOMalloc(size_t n) { return ::operator new(n); }
 static void IOFree(void *p,size_t) { ::operator delete(p); }
+// RA80I data path stats: zeroed buffer, and the IO80211 base push as a no-op.
+static void *IOMallocZero(size_t n) { void *p=::operator new(n); memset(p,0,n); return p; }
+static IOReturn mtkUpdateInterfaceDataStats(void *,void *) { return kIOReturnSuccess; }
 void *mbuf_data(mbuf_t p) { return p->bytes.data(); }
 size_t mbuf_pkthdr_len(mbuf_t p) { return p->bytes.size(); }
 unsigned mbuf_flags(mbuf_t p) { return p->flags; }
@@ -1269,7 +1273,7 @@ PACKED_TEST_SUFFIX = r'''
 
 def generate(ex: Extractor) -> str:
     names = [n for group in INTERFACE_GROUPS.values() for n in group.split()]
-    if len(names) != len(set(names)) or len(names) > 135:
+    if len(names) != len(set(names)) or len(names) > 145:
         raise ValueError("invalid extraction inventory")
     header = ex.text(INTERFACE_HEADER)
     public = header[header.index("public:") + len("public:"):header.index("private:")]

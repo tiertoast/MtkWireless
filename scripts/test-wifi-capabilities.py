@@ -43,7 +43,9 @@ struct Radio {uint32_t ic_caps=0; bool band5=false, band6=false;
     bool is6GBandSupport(){return band6;}};
 struct Hal {Radio radio;Radio*get80211Controller(){return &radio;}
     Radio*getDriverInfo(){return &radio;}};
-struct AirportMtkAwdlInterface {static bool nativeDataPathAvailable(){return true;}};
+static bool dpStatsOn=true; // RA80I boot-arg amtk_awdl_dpstats
+struct AirportMtkAwdlInterface {static bool nativeDataPathAvailable(){return true;}
+    static bool dataPathStatsEnabled(){return dpStatsOn;}};
 struct AirportMtkWlan {Hal hal;Hal*fHalService=&hal;bool awdlExperimental=false;
     uint32_t wifiReportedAwdlCapability=UINT32_MAX,wifiCapabilitiesQueryCount=0;
     IOReturn getCARD_CAPABILITIES(OSObject*,apple80211_capability_data*);};
@@ -78,7 +80,8 @@ int main(){
     // Apple80211Scan tests CARD_CAPABILITIES byte 9 bit 1 to encode
     // SCAN_SSID_LIST / SCAN_BSSID_LIST in the modern WCL SCAN_REQ.
     // Instant Hotspot supplies a list even when it contains only one SSID.
-    for(unsigned flags=0;flags<128;++flags){
+    for(unsigned flags=0;flags<256;++flags){
+        dpStatsOn=!(flags&128);
         driver.hal.radio.ic_caps=flags&63;
         driver.hal.radio.band5=flags&1;
         driver.hal.radio.band6=flags&64;
@@ -96,6 +99,9 @@ int main(){
         assert(bool(caps.capabilities[3]&0x20)==driver.hal.radio.band5);
         assert(bool(caps.capabilities[4]&1)==driver.awdlExperimental);
         assert(bool(caps.capabilities[17]&0x80)==bool(flags&IEEE80211_C_HE));
+        // RA80I driver data path stats: byte 17 bit 6 (IO80211 0xb45 & 0x40),
+        // only with native AWDL advertised and amtk_awdl_dpstats on.
+        assert(bool(caps.capabilities[17]&0x40)==(driver.awdlExperimental && dpStatsOn));
         // WCLDeviceConfiguration::is6GSupported: capability byte 0xf, bit 6.
         assert(bool(caps.capabilities[11]&0x40)==driver.hal.radio.band6);
     }
