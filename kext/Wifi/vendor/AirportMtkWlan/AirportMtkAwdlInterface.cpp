@@ -2333,6 +2333,9 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLHostPresence",static_cast<uint64_t>(state.presence),32);
     setProperty("MTKAWDLTrafficActive",trafficActive);
     setProperty("MTKAWDLDensePresence",densePresence);
+    setProperty("MTKAWDLIdleFill",idleFill);
+    setProperty("MTKAWDLIdleFillApplied",idleFillApplied,64);
+    setProperty("MTKAWDLSequenceHome",static_cast<uint64_t>(sequenceHome),8);
     setProperty("MTKAWDLDensePresenceTransitions",presenceTransitions,64);
     setProperty("MTKAWDLIdleCapActive",idleCapActive);
     setProperty("MTKAWDLIdleCapGapMS",idleCapGapUS/1000,32);
@@ -4322,7 +4325,25 @@ void AirportMtkAwdlInterface::applySequence(uint64_t now)
         state.setSequence(s,now);
         return;
     }
-    state.setSequence(densePresence ? mtkawdl::denseSequence(s,channel) : s,now);
+    // MtkWireless (2026-12-09, iPhone 17 Pro logs + MacBook sniffer): the
+    // iPhone schedules its TX to us from the sequence it saw when it cached
+    // us ("Caching peer") and never logged our later changes, although every
+    // MIF carried them. Cached during Low Power ([44 0 44 0 ...]) it sent in
+    // slot 0 only (1 MB/s); during Discovery in 6 slots (11 MB/s); during
+    // Data in all of them (41 MB/s). With SCC the radio stays on the AP
+    // channel in empty slots anyway, so advertising it there is true.
+    static int fillEnabled=-1;
+    if(fillEnabled<0) {
+        int value=1;
+        if(!PE_parse_boot_argn("amtk_awdl_idle_fill",&value,sizeof(value))) value=1;
+        fillEnabled=value!=0;
+    }
+    sequenceHome=hal->awdlSccHomeChannel();
+    const bool fill=fillEnabled && sequenceHome && sequenceHome==sequenceInfra &&
+        channel==sequenceHome && hal->awdlDensePresenceAllowed(channel);
+    if(fill && !idleFill) ++idleFillApplied;
+    idleFill=fill;
+    state.setSequence(densePresence || fill ? mtkawdl::denseSequence(s,channel) : s,now);
 }
 // MtkWireless (SCC): every live data peer with a known schedule must be on
 // `channel` in at least 8 of the next 32 AWs (25%), else we would starve it.
@@ -4399,7 +4420,9 @@ void AirportMtkAwdlInterface::updatePresence(uint64_t now)
     }
     if(want==densePresence) {
         // The AP channel changed (join, roam, leave): redo the slot mapping.
-        if(hal->awdlInfraChannel()!=sequenceInfra) applySequence(now);
+        // The SCC home channel can also drop out (fallback) or come back.
+        if(hal->awdlInfraChannel()!=sequenceInfra || hal->awdlSccHomeChannel()!=sequenceHome)
+            applySequence(now);
         return;
     }
     densePresence=want; ++presenceTransitions;

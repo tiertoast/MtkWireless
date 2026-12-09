@@ -401,6 +401,10 @@ private:
     // channel 6; amtk_awdl_infra_slot=1 keeps awdld's channel.
     uint8_t remapInfraSlot(uint8_t channel);
     uint8_t sequenceInfra = 0; uint64_t infraSlotRemaps = 0;
+    // MtkWireless (amtk_awdl_idle_fill, default 1): with SCC the BSS holds the
+    // radio on its channel, so awdld's empty slots are advertised there even
+    // while idle. The iPhone keeps the sequence it saw when caching us.
+    uint8_t sequenceHome = 0; bool idleFill = false; uint64_t idleFillApplied = 0;
     void updatePresence(uint64_t);
     // MtkWireless (SCC, amtk_awdl_scc): while AWDL data flows and every data
     // peer's schedule visits the AP channel, advertise and serve only that
