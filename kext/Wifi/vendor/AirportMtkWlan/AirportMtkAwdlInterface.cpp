@@ -478,6 +478,17 @@ void AirportMtkAwdlInterface::drainCompletions()
     setProperty("MTKAWDLNativeDroppedPackets",nativeDrops,64);
 }
 // Boot-arg amtk_awdl_sky_kick=0 disables the periodic requestDequeue.
+// MtkWireless (RA80L): boot-arg amtk_awdl_offchan_dwell=0 restores RA80J.
+static bool awdlOffchanDwellEnabled()
+{
+    static int enabled=-1;
+    if(enabled<0) {
+        int value=1;
+        if(!PE_parse_boot_argn("amtk_awdl_offchan_dwell",&value,sizeof(value))) value=1;
+        enabled=value!=0;
+    }
+    return enabled;
+}
 static bool awdlSkywalkKickEnabled()
 {
     static int value=-1;
@@ -2333,6 +2344,11 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLHostPresence",static_cast<uint64_t>(state.presence),32);
     setProperty("MTKAWDLTrafficActive",trafficActive);
     setProperty("MTKAWDLDensePresence",densePresence);
+    setProperty("MTKAWDLOffchanDwellEnabled",awdlOffchanDwellEnabled());
+    setProperty("MTKAWDLOffchanDwellChannel",static_cast<uint64_t>(offchanDwellChannel),32);
+    setProperty("MTKAWDLOffchanDwellMS",(offchanDwellUS+(offchanDwellChannel && offchanDwellSince && awdlNow()>offchanDwellSince ? awdlNow()-offchanDwellSince : 0))/1000,64);
+    setProperty("MTKAWDLOffchanDwellTransitions",offchanDwellTransitions,64);
+    setProperty("MTKAWDLOffchanDwellHeld",offchanDwellHeld,64);
     setProperty("MTKAWDLIdleFill",idleFill);
     setProperty("MTKAWDLIdleFillApplied",idleFillApplied,64);
     setProperty("MTKAWDLSequenceHome",static_cast<uint64_t>(sequenceHome),8);
@@ -2872,6 +2888,15 @@ void AirportMtkAwdlInterface::serviceInGate()
         if(awTimeline.open) { timer->setTimeoutMS(1); return; }
         if(shortGrant) ++awTimeline.shortGrants;
         bool pending=grant.pending && now<grant.deadline;
+        // MtkWireless (RA80L): a new ROC aborts the live one and costs ~130 ms
+        // at home. While dwelling, let the data-channel grant run out first.
+        if(!pending && offchanDwellChannel && grant.granted && grant.channel==offchanDwellChannel &&
+           grant.grantObservedAt && grant.grantObservedAt<=now && now+2000<grant.deadline) {
+            if(grant.grantObservedAt!=offchanDwellHeldAt) {
+                offchanDwellHeldAt=grant.grantObservedAt; ++offchanDwellHeld;
+            }
+            timer->setTimeoutMS(1); return;
+        }
         if(!pending) {
             if(mtkawdl::grantCoversReservedWindow(state,requestedWindow,requestedChannel,grant,now)) {
                 // An accepted ROC already covers the original future AW.
@@ -4400,8 +4425,21 @@ void AirportMtkAwdlInterface::updatePresence(uint64_t now)
             sccBusy=true;
     }
     const uint8_t home=hal->awdlSccHomeChannel();
+    // MtkWireless (RA80L): off-channel dwell, see offchanDwellChannel.
+    const uint8_t infra=hal->awdlInfraChannel();
+    const uint8_t dwell=awdlOffchanDwellEnabled() && busy && channel && infra &&
+        channel!=infra && channel!=home && hal->awdlChannelReachable(channel) ? channel : 0;
+    if(dwell!=offchanDwellChannel) {
+        if(offchanDwellChannel && offchanDwellSince && now>offchanDwellSince)
+            offchanDwellUS+=now-offchanDwellSince;
+        offchanDwellChannel=dwell; offchanDwellSince=dwell ? now : 0;
+        ++offchanDwellTransitions;
+    }
     bool wantScc=false, rejected=false;
-    if(home && hostSequenceValid && sccBusy) {
+    // MtkWireless (RA80L): SCC only if awdld's data channel is the AP's. AP on
+    // 36 (21 Dec): awdld moved data to 44, the iPhone kept 16/32 slots on 36,
+    // and SCC zeroed every 44 slot: no AWDL data, the iPhone fell back to LAN.
+    if(home && hostSequenceValid && sccBusy && channel==home) {
         wantScc=sccPeersOnChannel(home,now);
         rejected=!wantScc;
     }
@@ -4520,7 +4558,9 @@ bool AirportMtkAwdlInterface::channelReachable(uint8_t channel)
 uint8_t AirportMtkAwdlInterface::planOnlyChannel(uint64_t now)
 {
     uint8_t only=hal->awdlOnlyChannel();
-    if(only || !idleCapActive) return only;
+    if(only) return only;
+    if(offchanDwellChannel) return offchanDwellChannel;
+    if(!idleCapActive) return only;
     const uint8_t infra=hal->awdlInfraChannel();
     if(!infra) return only;
     // Still allowed for some channel: let planRadio pick; channelReachable

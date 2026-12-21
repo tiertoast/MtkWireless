@@ -411,6 +411,14 @@ private:
     // channel (other slots become 0): no off-channel ROC or PM handshake
     // mid-transfer. Idle, awdld's sequence and the idle cap apply as before.
     bool sccExclusive = false, sccRejecting = false;
+    // MtkWireless (RA80L, amtk_awdl_offchan_dwell): while AWDL data flows on
+    // a channel other than the AP's (AP on DFS 100, 36, 2.4 GHz...), plan only
+    // that channel and keep each off-channel grant until it ends. Firmware
+    // grants an off-channel ROC ~130 ms after the request while associated, so
+    // short per-window visits caught one window in two cycles (0.5 MB/s).
+    uint8_t offchanDwellChannel = 0;
+    uint64_t offchanDwellSince = 0, offchanDwellUS = 0, offchanDwellTransitions = 0;
+    uint64_t offchanDwellHeld = 0, offchanDwellHeldAt = 0;
     // Skywalk TX resume: submitNative refused packets (queue or completion
     // ring full) and Skywalk only retries when told to (requestDequeue).
     uint64_t amsduGated = 0;   // eligible but refused by awdlAmsduAllowed (rate/off)
