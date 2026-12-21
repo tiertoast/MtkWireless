@@ -841,6 +841,11 @@ pub extern "C" fn mtk_wlan_hop_rearm(now: u64, off_at: u64, strikes: u32) -> boo
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_visit_limit(ms: u32) -> u32 {
+    hop::visit_limit(ms)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn mtk_wlan_hop_reason_ok(reason: u8) -> bool {
     hop::reason_ok(reason)
 }

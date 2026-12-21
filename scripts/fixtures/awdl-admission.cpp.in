@@ -130,6 +130,7 @@ void setup(mwx_softc &s,bool transfer) {
     assert(ic.ic_wcl_join_requested && h.stats.sample==0xed000108 && !h.stats.out);
     assert(s.sc_awdl_infra_ps_sleeps==s.sc_awdl_infra_ps_wakes && !s.ps);
     ic.bss={&ic.ic_channels[100],true}; ic.ic_bss=&ic.bss;
+    h.visitMs=mtk_wlan_hop_visit_limit(0); // as at attach without the boot-arg
 }
 int main() {
     mwx_softc s={};
@@ -279,6 +280,33 @@ int main() {
         IOLockUnlock(2);
         puts("RA80R cooldown and rearm PASS");
     }
+    // RA80S: a direct visit lasts up to its own limit; a firmware ROC keeps
+    // 300 ms, and amtk_awdl_hop_visit=300 restores RA80R.
+    mode=0;
+    for(uint32_t arg : {0u,300u,451u}) {
+        setup(s,true);
+        h.visitMs=mtk_wlan_hop_visit_limit(arg);
+        const uint32_t limit=arg==300 ? 300 : 450;
+        for(uint32_t asked : {200u,715u}) {
+            h.returned=0; s.sc_awdl_scc_roc_left_at=0; queued=0;
+            s.ps=false; m.awdlInfraSleep(44); stamp+=2000;
+            assert(m.awdlReserve(44,asked,&t)==0 && queued==1 && !sent);
+            const uint32_t want=asked<limit ? asked : limit;
+            assert(h.clock.dwell_ms==want);
+            h.pm=1;
+            const uint64_t before=h.stats.visitUS, started=stamp;
+            mwx_hop_worker(&s);
+            const uint64_t open=h.stats.visitUS-before;
+            assert(open>=want*1000 && open<want*1000+2000 && h.stats.visitMaxUS==open);
+            assert(h.stats.awayMaxUS>=open && h.stats.awayMaxUS<=stamp-started && !h.off);
+        }
+        assert(h.stats.visitFull==2 && h.stats.back==2);
+        stamp+=100000; queued=0; h.enabled=false;
+        s.ps=false; m.awdlInfraSleep(44); stamp+=2000;
+        assert(m.awdlReserve(44,715,&t)==0 && sent==1 && !queued);
+        assert(wire[20]==(300&255) && wire[21]==(300>>8));
+    }
+    puts("RA80S visit limit, counters and unchanged ROC limit PASS");
     // The worker has retired after complete loss. A late OUT is not
     // evidence of home. A single valid late return wins before escalation.
     for(int seq : {12,14,15}) {

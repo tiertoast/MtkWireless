@@ -558,6 +558,9 @@ struct mwx_softc {
         uint8_t expected, response, pm, center, txChannel;
         // RA80Q: firmware switch reason for the visit and for the return.
         uint8_t outReason, backReason;
+        // RA80S: longest visit in ms, and when the current one was sent out.
+        uint32_t visitMs;
+        uint64_t outAt;
         uint32_t epoch;
         uint64_t generation, returned, sent, received;
         uint8_t outbound[76], inbound[76];
@@ -574,6 +577,7 @@ struct mwx_softc {
             uint64_t lateUS, lateMaxUS, lateResult, lateSeq, latency[7], lastUS[16], result[16];
             uint64_t calibrationUS, calibrationMaxUS, budgetMS, recoverAttempts, recovered;
             uint64_t recoverFailed, uncertainUS, linkRestarts, offCycles, rearmed;
+            uint64_t visitUS, visitMaxUS, visitFull, awayUS, awayMaxUS;
             uint64_t refused[MTK_REF_COUNT], lastRefusal, rocFallback, dispatched;
         } stats;
     } sc_hop;
@@ -3102,6 +3106,11 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
        backReason<0 || backReason>255 || !mtk_wlan_hop_reason_ok(uint8_t(backReason))) backReason=CH_SWITCH_NORMAL;
     sc->sc_hop.outReason=uint8_t(outReason);
     sc->sc_hop.backReason=uint8_t(backReason);
+    // RA80S: amtk_awdl_hop_visit = longest direct visit, 100-450 ms.
+    // Default 450; 300 restores RA80R.
+    int visitMs=0;
+    if(!PE_parse_boot_argn("amtk_awdl_hop_visit",&visitMs,sizeof(visitMs)) || visitMs<0) visitMs=0;
+    sc->sc_hop.visitMs=mtk_wlan_hop_visit_limit(uint32_t(visitMs));
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
 
@@ -11782,6 +11791,12 @@ static void mwx_hop_worker(void *arg)
                 ++h.stats.out;
             } else h.cancel=true;
         } else if(action!=MTK_HOP_OUT) {
+            if(action==MTK_HOP_CLOSE && t.grantAtUS && now>t.grantAtUS) {
+                const uint64_t open=now-t.grantAtUS;
+                h.stats.visitUS+=open;
+                if(open>h.stats.visitMaxUS) h.stats.visitMaxUS=open;
+                if(!cancel) ++h.stats.visitFull;
+            }
             h.txChannel=0;
             r.cancel();
         }
@@ -11796,6 +11811,11 @@ static void mwx_hop_worker(void *arg)
                 mwx_home_confirm_locked(sc,now);
                 if(!h.struck) h.offStrikes=0;
                 ++h.stats.back;
+                if(h.outAt && now>h.outAt) {
+                    const uint64_t away=now-h.outAt;
+                    h.stats.awayUS+=away;
+                    if(away>h.stats.awayMaxUS) h.stats.awayMaxUS=away;
+                }
                 sc->sc_awdl_scc_roc_left_at=now;
             } else if(action==MTK_HOP_SKIP) {
                 h.preferRoc=true;
@@ -11819,6 +11839,7 @@ static void mwx_hop_worker(void *arg)
         if(send) {
             h.expected=action;
             h.issued[action]=h.sent=now;
+            if(action==MTK_HOP_OUT) h.outAt=now;
             h.received=0;
         }
         IOLockUnlock(sc->sc_awdl_lock);
@@ -13103,6 +13124,7 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     // MtkWireless: away from the AP's channel only after it was told we
     // sleep and that null frame had ~2ms to go out; keep the visit short.
     uint8_t infra=awdlInfraChannel();
+    uint32_t visitMs=durationMs;
     // MtkWireless (SCC): the BSS already holds the radio on its channel;
     // a ROC there would only add 20-40 ms of grant latency per window.
     if(infra && channel==infra && channel==awdlSccHomeChannel()) {
@@ -13118,6 +13140,8 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
             ++com->sc_awdl_roc_pm_blocked;
             return kIOReturnNotReady;
         }
+        // RA80S: a direct visit has its own, longer limit.
+        if(visitMs>com->sc_hop.visitMs) visitMs=com->sc_hop.visitMs;
         if(durationMs>mwxAwdlOffChannelMaxMs) durationMs=mwxAwdlOffChannelMaxMs;
     }
     int abortRv=mwx_awdl_abort(com);
@@ -13152,7 +13176,7 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     const bool candidate=infra>=36 && infra<=165 && channel>=36 && channel!=infra;
     if(candidate) {
         const uint8_t center=com->sc_hop.enabled ? mwx_hop_center(com,infra,channel) : 0;
-        const uint8_t route=mwx_hop_dispatch(com,operation.epoch,token,infra,channel,center,durationMs,timing);
+        const uint8_t route=mwx_hop_dispatch(com,operation.epoch,token,infra,channel,center,visitMs,timing);
         if(route==MTK_ROUTE_HOP) return kIOReturnSuccess;
         if(route==MTK_ROUTE_WAIT) return kIOReturnNotReady;
         if(route!=MTK_ROUTE_ROC) return kIOReturnAborted;
@@ -13402,6 +13426,12 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLHopEnabled",hopEnabled);
     mwxController()->setProperty("MTKAWDLHopOutReason",uint64_t(com->sc_hop.outReason),32);
     mwxController()->setProperty("MTKAWDLHopBackReason",uint64_t(com->sc_hop.backReason),32);
+    mwxController()->setProperty("MTKAWDLHopVisitLimitMS",uint64_t(com->sc_hop.visitMs),32);
+    mwxController()->setProperty("MTKAWDLHopVisitMS",hs.visitUS/1000,64);
+    mwxController()->setProperty("MTKAWDLHopVisitMaxUS",hs.visitMaxUS,64);
+    mwxController()->setProperty("MTKAWDLHopVisitFull",hs.visitFull,64);
+    mwxController()->setProperty("MTKAWDLHopAwayMS",hs.awayUS/1000,64);
+    mwxController()->setProperty("MTKAWDLHopAwayMaxUS",hs.awayMaxUS,64);
     mwxController()->setProperty("MTKAWDLHopActive",hopActive);
     mwxController()->setProperty("MTKAWDLHopOff",hopOff);
     mwxController()->setProperty("MTKAWDLHopUncertain",hopUnknown);

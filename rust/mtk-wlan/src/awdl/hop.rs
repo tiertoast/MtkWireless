@@ -187,6 +187,21 @@ pub struct Clock {
     pub budget_ms: u8,
 }
 
+/// RA80S. Longest direct visit. A data sequence has runs of six and five
+/// 65.5 ms windows, and the grant arrives ~45 ms before the first one: 300 ms
+/// covered four windows of each run (8 of 11), 450 ms covers both runs. It must
+/// stay below ~495 ms, or a visit can reach the next run across idle slots.
+pub const VISIT_MAX_MS: u32 = 450;
+
+/// Boot-arg value to limit. Out of range means the default.
+pub fn visit_limit(ms: u32) -> u32 {
+    if (100..=VISIT_MAX_MS).contains(&ms) {
+        ms
+    } else {
+        VISIT_MAX_MS
+    }
+}
+
 pub const POLL: u8 = 0;
 pub const OPEN: u8 = 1;
 pub const CLOSE: u8 = 2;
@@ -248,7 +263,7 @@ impl Clock {
                     return SKIP;
                 }
                 if empty && pm == 1 {
-                    self.dwell_ms = self.dwell_ms.min(300);
+                    self.dwell_ms = self.dwell_ms.min(VISIT_MAX_MS);
                     return self.enter(now, OUT, OUT);
                 }
             }
@@ -368,14 +383,14 @@ mod tests {
         assert_eq!(c.step(3, false, false, 1, 0), POLL);
         assert_eq!(c.step(4, false, true, 1, 0), OUT);
         assert_eq!(c.step(10, false, true, 1, 1), OPEN);
-        assert_eq!(c.dwell_ms, 300);
-        assert_eq!(c.step(300009, false, true, 1, 0), POLL);
-        assert_eq!(c.step(300010, false, false, 1, 0), CLOSE);
-        assert_eq!(c.step(310009, false, false, 1, 0), POLL);
-        assert_eq!(c.step(310010, false, false, 1, 0), BACK);
-        assert_eq!(c.step(310011, false, true, 1, 1), HOME);
-        assert!(!rested(410010, 310011));
-        assert!(rested(410011, 310011));
+        assert_eq!(c.dwell_ms, 450);
+        assert_eq!(c.step(450009, false, true, 1, 0), POLL);
+        assert_eq!(c.step(450010, false, false, 1, 0), CLOSE);
+        assert_eq!(c.step(460009, false, false, 1, 0), POLL);
+        assert_eq!(c.step(460010, false, false, 1, 0), BACK);
+        assert_eq!(c.step(460011, false, true, 1, 1), HOME);
+        assert!(!rested(560010, 460011));
+        assert!(rested(560011, 460011));
         assert!(!rested(0, u64::MAX));
     }
 
@@ -563,6 +578,66 @@ mod cooldown_tests {
             assert!(rearm(1_000 + wait, 1_000, strikes));
             // A clock that goes backwards never rearms early.
             assert!(!rearm(999, 1_000, strikes));
+        }
+    }
+}
+
+#[cfg(test)]
+mod visit_tests {
+    use super::*;
+    use crate::awdl::protocol::{AW_US, Reservation};
+    use crate::awdl::timeline::{Window, grant_covers_window};
+
+    /// Windows of a run starting at `first` that one visit covers.
+    fn covered(limit: u32, grant_at: u64, first: u64, count: u64) -> u64 {
+        let eaw = 4 * u64::from(AW_US);
+        let mut g = Reservation::default();
+        g.request(1, 44, grant_at - 10_000);
+        assert!(g.grant(1, 44, limit, grant_at));
+        (0..count)
+            .filter(|i| {
+                let start = first + i * eaw;
+                let w = Window {
+                    start,
+                    end: start + eaw,
+                    channel: 44,
+                    presence: 4,
+                    ..Default::default()
+                };
+                grant_covers_window(&w, &g, start)
+            })
+            .count() as u64
+    }
+
+    #[test]
+    fn limits() {
+        for ms in [0, 1, 99, 451, 1100, u32::MAX] {
+            assert_eq!(visit_limit(ms), 450);
+        }
+        for ms in [100, 300, 449, 450] {
+            assert_eq!(visit_limit(ms), ms);
+        }
+    }
+
+    #[test]
+    fn whole_data_run() {
+        let first = 1_000_000;
+        // RA80R: four windows whatever the run length.
+        assert_eq!(covered(300, first - 45_000, first, 6), 4);
+        for early in (34_000..=45_000).step_by(1000) {
+            assert_eq!(covered(450, first - early, first, 6), 6);
+            assert_eq!(covered(450, first - early, first, 5), 5);
+        }
+    }
+
+    #[test]
+    fn never_reaches_the_next_run() {
+        // Seven slots from one run's start to the next in idle sequences,
+        // for grants up to 19 ms late (9 ms start tolerance, 10 ms switch).
+        let first = 1_000_000;
+        let next = first + 7 * 4 * u64::from(AW_US);
+        for grant_at in (first - 45_000..=first + 19_000).step_by(1000) {
+            assert_eq!(covered(VISIT_MAX_MS, grant_at, next, 1), 0);
         }
     }
 }
