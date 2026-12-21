@@ -203,6 +203,17 @@ pub fn budget(cal_us: u64) -> u8 {
     cal_us.saturating_mul(4).div_ceil(1000).clamp(40, 200) as u8
 }
 
+/// RA80R. A strike turns the direct path off for a bounded cooldown:
+/// 5, 10, 20, 40 s, then 60 s. Strikes reset after a clean visit.
+pub fn cooldown_us(strikes: u32) -> u64 {
+    let shift = strikes.clamp(1, 5) - 1;
+    (5_000_000u64 << shift).min(60_000_000)
+}
+
+pub fn rearm(now: u64, off_at: u64, strikes: u32) -> bool {
+    now >= off_at && now - off_at >= cooldown_us(strikes)
+}
+
 pub fn bucket(us: u64) -> u8 {
     [10_000, 20_000, 40_000, 80_000, 120_000, 200_000]
         .iter()
@@ -529,6 +540,29 @@ mod recovery_tests {
                 }
                 assert!(finished);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_cooldown() {
+        assert_eq!(cooldown_us(0), 5_000_000);
+        assert_eq!(cooldown_us(1), 5_000_000);
+        assert_eq!(cooldown_us(2), 10_000_000);
+        assert_eq!(cooldown_us(4), 40_000_000);
+        assert_eq!(cooldown_us(5), 60_000_000);
+        assert_eq!(cooldown_us(u32::MAX), 60_000_000);
+        for strikes in 0..10 {
+            let wait = cooldown_us(strikes);
+            assert!(wait <= 60_000_000);
+            assert!(!rearm(1_000 + wait - 1, 1_000, strikes));
+            assert!(rearm(1_000 + wait, 1_000, strikes));
+            // A clock that goes backwards never rearms early.
+            assert!(!rearm(999, 1_000, strikes));
         }
     }
 }

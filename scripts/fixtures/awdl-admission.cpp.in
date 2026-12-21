@@ -111,7 +111,8 @@ int mwx_hop_send(mwx_softc *s,uint8_t seq) {
     int d=mode-1;
     for(int i=12;i<seq;++i) d/=3;
     response[seq]=d%3;
-    if(response[seq]) due[seq]=stamp+(seq==13 ? 50000 : seq==14 ? 80000 : seq==15 ? 120000 : 150000);
+    // RA80R: fixed 200 ms budget; each original reply misses its own deadline.
+    if(response[seq]) due[seq]=stamp+(seq==13 ? 210000 : seq==14 ? 240000 : seq==15 ? 280000 : 150000);
     return 0;
 }
 static bool mwx_awdl_current(mwx_softc *,uint32_t);
@@ -232,16 +233,16 @@ int main() {
         h.pm=1;
         mwx_hop_worker(&s);
         queued=0;
-        for(int i=0;i<110;++i) {
+        for(int i=0;i<300;++i) { // RA80R: replies arrive up to 280 ms late
             IOSleep(1);
             if(i%10==9 && !restarts) mwx_home_watch(&s);
         }
-        assert(!held && !h.active && !h.stats.out && h.off && stamp<1200000);
+        assert(!held && !h.active && !h.stats.out && h.off && stamp<1400000); // RA80R: 4 x 200 ms
         int n=mode-1;
         bool proof=n%3==1 || n/9%3==1 || n/27%3==1;
-        if(n/3%3) assert(h.stats.lastUS[13]==50000);
-        if(n/9%3) assert(h.stats.lastUS[14]==80000);
-        if(n/27%3 && h.issued[15]) assert(h.stats.lastUS[15]==120000);
+        if(n/3%3) assert(h.stats.lastUS[13]==210000);
+        if(n/9%3) assert(h.stats.lastUS[14]==240000);
+        if(n/27%3 && h.issued[15]) assert(h.stats.lastUS[15]==280000);
         if(!proof) {
             assert(restarts==1 && !wakes && h.uncertain && h.stats.recoverFailed==1);
             // Model a subsequent confirmed ordinary reassociation, never
@@ -254,6 +255,29 @@ int main() {
         assert(!h.uncertain && !s.ps);
         m.awdlInfraSleep(44); stamp+=2000;
         assert(m.awdlReserve(44,87,&t)==0 && sent==1 && h.stats.rocFallback==1);
+    }
+    // RA80R: a struck direct path rearms after a bounded cooldown and a
+    // clean visit resets the backoff.
+    {
+        setup(s,true);
+        IOLockLock(2);
+        mwx_hop_strike_locked(&s,stamp);
+        mwx_hop_strike_locked(&s,stamp);
+        assert(h.off && h.offStrikes==1 && h.stats.offCycles==1);
+        stamp+=4999999; mwx_hop_rearm_locked(&s,stamp);
+        assert(h.off);
+        stamp+=1; mwx_hop_rearm_locked(&s,stamp);
+        assert(!h.off && h.stats.rearmed==1);
+        h.struck=false;
+        mwx_hop_strike_locked(&s,stamp);
+        stamp+=9999999; mwx_hop_rearm_locked(&s,stamp);
+        assert(h.off && h.offStrikes==2);
+        h.uncertain=true; stamp+=1; mwx_hop_rearm_locked(&s,stamp);
+        assert(h.off);
+        h.uncertain=false; mwx_hop_rearm_locked(&s,stamp);
+        assert(!h.off && h.stats.rearmed==2);
+        IOLockUnlock(2);
+        puts("RA80R cooldown and rearm PASS");
     }
     // The worker has retired after complete loss. A late OUT is not
     // evidence of home. A single valid late return wins before escalation.

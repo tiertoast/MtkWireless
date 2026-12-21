@@ -564,12 +564,16 @@ struct mwx_softc {
         mtk_wlan_hop_clock clock;
         uint64_t issued[16], uncertainAt, wakeDeadline, watchGeneration;
         bool proof, eligible, watching, answered[16];
+        // RA80R: off is a bounded cooldown, not until reboot.
+        bool struck;
+        uint32_t offStrikes;
+        uint64_t offAt;
         struct {
             uint64_t out, back, failed, backFailed, late, malformed, switchUS, maxUS;
             uint64_t rx, rx80, drops, skipped, canceled, pmFailed, sample, timeouts;
             uint64_t lateUS, lateMaxUS, lateResult, lateSeq, latency[7], lastUS[16], result[16];
             uint64_t calibrationUS, calibrationMaxUS, budgetMS, recoverAttempts, recovered;
-            uint64_t recoverFailed, uncertainUS, linkRestarts;
+            uint64_t recoverFailed, uncertainUS, linkRestarts, offCycles, rearmed;
             uint64_t refused[MTK_REF_COUNT], lastRefusal, rocFallback, dispatched;
         } stats;
     } sc_hop;
@@ -5279,6 +5283,30 @@ static void mwx_home_confirm_locked(mwx_softc *sc,uint64_t now)
     ++h.stats.recovered;
 }
 
+// RA80R. One late or missing reply (RA80Q hardware: 152 ms once in ~600
+// switches of 10-20 ms) turned the direct path off until reboot and the
+// ROC fallback then stalled AirDrop. Count one strike per visit and retry
+// after 5, 10, 20, 40, 60 s. Caller holds sc_awdl_lock.
+static void mwx_hop_strike_locked(mwx_softc *sc,uint64_t now)
+{
+    auto &h=sc->sc_hop;
+    h.off=true;
+    if(h.struck) return;
+    h.struck=true;
+    h.offAt=now;
+    if(h.offStrikes<UINT32_MAX) ++h.offStrikes;
+    ++h.stats.offCycles;
+}
+
+static void mwx_hop_rearm_locked(mwx_softc *sc,uint64_t now)
+{
+    auto &h=sc->sc_hop;
+    if(!h.off || h.active || h.uncertain || !h.calibrated) return;
+    if(!mtk_wlan_hop_rearm(now,h.offAt,h.offStrikes)) return;
+    h.off=false;
+    ++h.stats.rearmed;
+}
+
 static void mwx_hop_observe_locked(mwx_softc *sc,uint8_t seq,uint8_t result,uint64_t now)
 {
     auto &h=sc->sc_hop;
@@ -5308,7 +5336,7 @@ static void mwx_hop_observe_locked(mwx_softc *sc,uint8_t seq,uint8_t result,uint
     h.answered[seq]=true;
     if(current) { h.received=now; h.response=result; }
     if(!h.eligible || sc->sc_resetting || sc->sc_sys_suspended || sc->sc_detaching) return;
-    if(late) h.off=true;
+    if(late) mwx_hop_strike_locked(sc,now);
     if(mtk_wlan_hop_home_reply(seq,result)) {
         h.proof=true;
         if(!h.active && h.uncertain) {
@@ -11533,10 +11561,14 @@ static uint8_t mwx_hop_center(mwx_softc *sc,uint8_t infra,uint8_t channel)
     return mtk_wlan_hop_center(infra,channel,mask);
 }
 
+// Defined next to the reply observer (RA80R).
+static void mwx_hop_rearm_locked(mwx_softc *,uint64_t);
+
 static uint8_t mwx_hop_advertised(mwx_softc *sc,uint8_t infra,uint8_t channel)
 {
     if(!sc->sc_hop.enabled || !mwx_awdl_offchan_enabled()) return 0;
     IOLockLock(sc->sc_awdl_lock);
+    mwx_hop_rearm_locked(sc,mwx_awdl_now());
     const bool ready=sc->sc_hop.calibrated && !sc->sc_hop.off &&
         !sc->sc_hop.uncertain && sc->sc_bss_bw<=CMD_CBW_80MHZ;
     IOLockUnlock(sc->sc_awdl_lock);
@@ -11628,6 +11660,7 @@ static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     auto r=mwx_hop_inputs_locked(sc);
     r.disabled=!h.enabled;
     r.uncalibrated=!h.calibrated;
+    mwx_hop_rearm_locked(sc,now);
     r.off=h.off;
     r.width=width>CMD_CBW_80MHZ;
     r.block=!center;
@@ -11660,8 +11693,11 @@ static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     h.cancel=false;
     h.epoch=epoch;
     h.center=center;
-    h.clock={now,ms,0,uint8_t(h.stats.budgetMS ? h.stats.budgetMS : 40)};
+    // RA80R: fixed 200 ms reply budget. With reason 9 switches take 10-20
+    // ms; an adaptive budget from the last ordinary switch could drop to 40.
+    h.clock={now,ms,0,200};
     h.proof=false;
+    h.struck=false;
     h.eligible=h.watching=true;
     h.watchGeneration=h.generation;
     h.wakeDeadline=0;
@@ -11734,8 +11770,8 @@ static void mwx_hop_worker(void *arg)
                 if(!h.response) ++h.stats.timeouts;
                 if(prev==MTK_HOP_OUT) ++h.stats.failed;
                 else if(prev!=MTK_HOP_RECOVER) ++h.stats.backFailed;
-                // No reuse after a lost response, even across AWDL sessions.
-                h.off=true;
+                // RA80R: cooldown, then retry (was: off until reboot).
+                mwx_hop_strike_locked(sc,now);
             }
             h.expected=h.response=0;
         }
@@ -11750,13 +11786,15 @@ static void mwx_hop_worker(void *arg)
             r.cancel();
         }
         if(action==MTK_HOP_RECOVER) {
-            h.off=h.uncertain=true;
+            h.uncertain=true;
+            mwx_hop_strike_locked(sc,now);
             h.uncertainAt=now;
             ++h.stats.recoverAttempts;
         }
         if(action==MTK_HOP_SKIP || action==MTK_HOP_HOME || action==MTK_HOP_UNCERTAIN) {
             if(action==MTK_HOP_HOME) {
                 mwx_home_confirm_locked(sc,now);
+                if(!h.struck) h.offStrikes=0;
                 ++h.stats.back;
                 sc->sc_awdl_scc_roc_left_at=now;
             } else if(action==MTK_HOP_SKIP) {
@@ -11768,7 +11806,7 @@ static void mwx_hop_worker(void *arg)
                 if(!lost) ++h.stats.recoverFailed;
                 if(lost) h.eligible=false;
                 h.uncertain=true;
-                h.off=true;
+                mwx_hop_strike_locked(sc,now);
             }
             if(cancel) ++h.stats.canceled;
             h.returned=now;
@@ -13414,6 +13452,9 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLHopCalibrationUS",hs.calibrationUS,64);
     mwxController()->setProperty("MTKAWDLHopCalibrationMaxUS",hs.calibrationMaxUS,64);
     mwxController()->setProperty("MTKAWDLHopBudgetMS",hs.budgetMS,64);
+    mwxController()->setProperty("MTKAWDLHopOffCycles",hs.offCycles,64);
+    mwxController()->setProperty("MTKAWDLHopRearmed",hs.rearmed,64);
+    mwxController()->setProperty("MTKAWDLHopOffStrikes",uint64_t(com->sc_hop.offStrikes),32);
     mwxController()->setProperty("MTKAWDLHopRecoverAttempts",hs.recoverAttempts,64);
     mwxController()->setProperty("MTKAWDLHopRecovered",hs.recovered,64);
     mwxController()->setProperty("MTKAWDLHopRecoverFailed",hs.recoverFailed,64);
