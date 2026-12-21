@@ -814,6 +814,7 @@ void AirportMtkAwdlInterface::shutdownInGate()
 {
     if(stopping) return;
     cancelSyncEnable();
+    recordServiceStop(5);
     invalidateDataRxAdmission(); stopping=true;
     if(awTimeline.open) notifyAvailabilityWindowEnd(awdlNow());
     awTimeline.reset(); resetForwardAdmission();
@@ -924,7 +925,7 @@ IOReturn AirportMtkAwdlInterface::setInterfaceEnableInGate(bool value)
     IOReturn status=super::setInterfaceEnable(value);
     if(status==kIOReturnSuccess && !stopping)
         status=reportLinkStatus(value ? 3 : 1,value ? 0x80 : 0x82);
-    if(!value && !stopping) setSync(false);
+    if(!value && !stopping) setSync(false,2);
     setProperty("MTKAWDLInterfaceEnableRequested",value);
     setProperty("MTKAWDLInterfaceEnableStatus",static_cast<uint64_t>(status),32);
     return status;
@@ -945,21 +946,29 @@ bool AirportMtkAwdlInterface::setLinkStateInGate(IO80211LinkState value,unsigned
 {
     if(stopping) return false;
     invalidateDataRxAdmission();
-    if(value==kIO80211NetworkLinkDown) { cancelSyncEnable(); setSync(false); }
+    if(value==kIO80211NetworkLinkDown) { cancelSyncEnable(); setSync(false,3); }
     setProperty("MTKAWDLNativeLinkState",static_cast<uint64_t>(value),32);
     return super::setLinkState(value,reason);
 }
-IOReturn AirportMtkAwdlInterface::setSync(bool value)
+void AirportMtkAwdlInterface::recordServiceStop(unsigned reason)
+{
+    if(!enabled) return;
+    setProperty("MTKAWDLServiceStops",++serviceStops,64);
+    setProperty("MTKAWDLServiceStopReason",uint64_t(reason),32);
+    setProperty("MTKAWDLServiceStopUS",awdlNow(),64);
+    setProperty("MTKAWDLServiceTicks",serviceTicks,64);
+}
+IOReturn AirportMtkAwdlInterface::setSync(bool value,unsigned source)
 {
     retain();
     IOReturn status=_fCommandGate ? _fCommandGate->runAction(syncGated,this,
-                            reinterpret_cast<void *>(uintptr_t(value))) : kIOReturnNotReady;
+                            reinterpret_cast<void *>(uintptr_t(value)),reinterpret_cast<void *>(uintptr_t(source))) : kIOReturnNotReady;
     release(); return status;
 }
-IOReturn AirportMtkAwdlInterface::syncGated(OSObject*,void *arg,void *value,void*,void*)
+IOReturn AirportMtkAwdlInterface::syncGated(OSObject*,void *arg,void *value,void *source,void*)
 {
     auto self=static_cast<AirportMtkAwdlInterface *>(arg);
-    return self->setSyncInGate(value!=NULL);
+    return self->setSyncInGate(value!=NULL,unsigned(uintptr_t(source)));
 }
 void AirportMtkAwdlInterface::finishAvailabilityWindowForDisable()
 {
@@ -1137,6 +1146,7 @@ IOReturn AirportMtkAwdlInterface::continueSyncEnable(uint64_t generation)
             if(syncEnable.deferred) ++syncRecovered;
             timer->setTimeoutMS(1); return kIOReturnSuccess;
         }
+        recordServiceStop(8);
         enabled=false; txSession=0;
         if(snapshot.ready) {
             if(syncEnable.attempts>=16) { syncEnable.phase=SyncEnable::None; return kIOReturnTimeout; }
@@ -1203,10 +1213,15 @@ void AirportMtkAwdlInterface::serviceSyncEnable()
     syncOwner=NULL;
     _fCommandGate->commandWakeup(&syncOwner,false);
 }
-IOReturn AirportMtkAwdlInterface::setSyncInGate(bool value)
+IOReturn AirportMtkAwdlInterface::setSyncInGate(bool value,unsigned source)
 {
     if(stopping || !hal || !timer || !_fCommandGate) return kIOReturnNotReady;
     ++syncRequests;
+    setProperty("MTKAWDLLastSyncSource",uint64_t(source),32);
+    setProperty("MTKAWDLLastSyncValue",value);
+    setProperty(value ? "MTKAWDLLastEnableUS" : "MTKAWDLLastDisableUS",awdlNow(),64);
+    setProperty(value ? "MTKAWDLEnableRequests" : "MTKAWDLDisableRequests",
+        value ? ++syncOnRequests : ++syncOffRequests,64);
     IOThread caller=IOThreadSelf();
     // A rejected synchronous recursion cannot wait for its own stack. Native
     // disable/leave/shutdown also cancel explicitly before their callbacks.
@@ -1216,7 +1231,7 @@ IOReturn AirportMtkAwdlInterface::setSyncInGate(bool value)
     const uint64_t generation=syncEnable.generation, acceptedAt=awdlNow();
     syncRequestGeneration=generation;
     const uint64_t deadline=acceptedAt+3000000;
-    if(!value) { invalidateDataRxAdmission(); enabled=false; }
+    if(!value) { recordServiceStop(source); invalidateDataRxAdmission(); enabled=false; }
     while(syncOwner) {
         if(stopping) return kIOReturnNotReady;
         if(generation!=syncEnable.generation) return kIOReturnAborted;
@@ -2492,7 +2507,9 @@ void AirportMtkAwdlInterface::serviceInGate()
     const uint64_t serviceAt=awdlNow();
     const uint64_t serviceSession=txSession, serviceGeneration=syncRequestGeneration;
     MtkMwx::AwdlSyncSnapshot syncSnapshot={}; hal->awdlSyncSnapshot(syncSnapshot);
-    if(!hal->awdlIsEnabled() || syncSnapshot.session!=serviceSession) {
+    const bool halLive=hal->awdlIsEnabled();
+    if(!halLive || syncSnapshot.session!=serviceSession) {
+        recordServiceStop(halLive ? 7 : 6);
         // Transport reset invalidates the secondary BSS and all grants.
         invalidateDataRxAdmission();
         state.holdClock(0);
@@ -4062,7 +4079,7 @@ IOReturn AirportMtkAwdlInterface::getAWDL_SYNC_STATE(apple80211_awdl_sync_state 
 IOReturn AirportMtkAwdlInterface::setAWDL_SYNC_STATE(apple80211_awdl_sync_state *d) {
     if(!d || d->version>APPLE80211_VERSION) return kIOReturnBadArgument;
     if(!d->state) {
-        IOReturn status=setSync(false);
+        IOReturn status=setSync(false,4);
         if(status==kIOReturnSuccess) syncState=*d;
         return status;
     }

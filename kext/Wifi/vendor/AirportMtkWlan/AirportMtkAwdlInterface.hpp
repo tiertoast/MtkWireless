@@ -92,6 +92,7 @@ public:
     IOReturn setSSID(apple80211_ssid_data*) override { return kIOReturnUnsupported; }
     IOReturn setCHANNEL(apple80211_channel_data*) override { return kIOReturnUnsupported; }
     IOReturn setAWDL_SYNC_PARAMS(apple80211_awdl_sync_params*) override;
+    IOReturn controllerSyncOff(bool adapter) { return setSync(false,adapter ? 9 : 10); }
     IOReturn setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled*) override;
     IOReturn setAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(apple80211_awdl_extension_state_machine_parameter*) override;
     IOReturn setAWDL_ELECTION_ID(apple80211_awdl_election_id*) override;
@@ -260,9 +261,11 @@ private:
     uint64_t txStatusCompletions = 0, txStatusDiscarded = 0;
     void notifyAvailabilityWindowStart(uint8_t,uint64_t);
     void notifyAvailabilityWindowEnd(uint64_t);
-    IOReturn setSync(bool);
+    IOReturn setSync(bool, unsigned source=1);
+    void recordServiceStop(unsigned);
+    uint64_t serviceStops=0, syncOnRequests=0, syncOffRequests=0;
     static IOReturn syncGated(OSObject*,void*,void*,void*,void*);
-    IOReturn setSyncInGate(bool);
+    IOReturn setSyncInGate(bool,unsigned);
     mbuf_t makeFrame(const uint8_t*, size_t);
     // Workloop-gated service scratch: makeFrame copies it before every
     // firmware/native call that can sleep or re-enter this interface.

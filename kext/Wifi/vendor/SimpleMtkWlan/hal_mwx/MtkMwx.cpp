@@ -549,8 +549,9 @@ struct mwx_softc {
     // after a failed reply. Keep ownership until a disconnect is acknowledged.
     bool sc_awdl_station_pending[4];
     mtkawdl::Reservation sc_awdl_roc;
-    // RA80N. Mutable fields protected by sc_awdl_lock. The two requests
+    // RA80P. Mutable fields protected by sc_awdl_lock. The two requests
     // are immutable from dispatch to worker retirement.
+    CTimeout *sc_hop_to;
     struct task sc_hop_task;
     struct {
         bool enabled, calibrated, active, cancel, off, uncertain, preferRoc;
@@ -559,9 +560,14 @@ struct mwx_softc {
         uint64_t generation, returned, sent, received;
         uint8_t outbound[76], inbound[76];
         mtk_wlan_hop_clock clock;
+        uint64_t issued[16], uncertainAt, wakeDeadline, watchGeneration;
+        bool proof, eligible, watching, answered[16];
         struct {
             uint64_t out, back, failed, backFailed, late, malformed, switchUS, maxUS;
             uint64_t rx, rx80, drops, skipped, canceled, pmFailed, sample, timeouts;
+            uint64_t lateUS, lateMaxUS, lateResult, lateSeq, latency[7], lastUS[16], result[16];
+            uint64_t calibrationUS, calibrationMaxUS, budgetMS, recoverAttempts, recovered;
+            uint64_t recoverFailed, uncertainUS, linkRestarts;
             uint64_t refused[MTK_REF_COUNT], lastRefusal, rocFallback, dispatched;
         } stats;
     } sc_hop;
@@ -886,7 +892,7 @@ struct mwx_softc {
 		struct mbuf	*mcu_m;
 		uint32_t	 mcu_cmd;
 		uint32_t	 mcu_int;
-		uint64_t	 mcu_cookie;
+		uint64_t	 mcu_cookie, startedUS;
 		bool		 mcu_busy;
 		bool		 mcu_waiting;
 		volatile int	 mcu_done;
@@ -1081,11 +1087,13 @@ pkt_hex_dump(struct mbuf *m)
 int	mwx_init(struct ifnet *);
 void	mwx_stop(struct ifnet *);
 static void mwx_hop_worker(void *);
+static void mwx_home_watch(void *);
 static uint64_t mwx_awdl_now();
 static bool mwx_awdl_channel_allowed(mwx_softc *,uint8_t);
 static_assert(sizeof(mtk_wlan_hop_refusals)==19 && sizeof(mtk_wlan_hop_decision)==8 &&
     offsetof(mtk_wlan_hop_decision,reason)==5,"hop admission ABI");
-static_assert(sizeof(mtk_wlan_hop_clock)==16 && offsetof(mtk_wlan_hop_clock,phase)==12,
+static_assert(sizeof(mtk_wlan_hop_clock)==16 && offsetof(mtk_wlan_hop_clock,phase)==12 &&
+    offsetof(mtk_wlan_hop_clock,budget_ms)==13,
     "hop clock ABI");
 static void mwx_awdl_quiesce(struct mwx_softc *, bool drainCalls=true);
 static int mwx_awdl_abort(struct mwx_softc *);
@@ -1638,7 +1646,12 @@ mwx_stop(struct ifnet *ifp)
 
 	ifp->if_timer = 0;
 	ifp->if_flags &= ~IFF_RUNNING;
-	ifq_clr_oactive(&ifp->if_snd);
+    timeout_del(&sc->sc_hop_to);
+    if(sc->sc_hop.enabled) mwx_set_infra_ps(sc,false); // association is being destroyed
+    IOLockLock(sc->sc_awdl_lock);
+    sc->sc_hop.eligible=sc->sc_hop.watching=false;
+    IOLockUnlock(sc->sc_awdl_lock);
+    ifq_clr_oactive(&ifp->if_snd);
 
 	if (was_running) {
 		struct mwx_node *mn;
@@ -3272,6 +3285,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 	task_set(&sc->sc_syspm_task, mwx_syspm_task, sc, "mwx_syspm");
 	task_set(&sc->sc_scan_task, mwx_end_scan_task, sc, "mwx_scan");
 	timeout_set(&sc->sc_reset_to, mwx_reset_timeo, sc);
+    timeout_set(&sc->sc_hop_to, mwx_home_watch, sc);
 	timeout_set(&sc->sc_scan_to, mwx_scan_timeo, sc);
 	timeout_set(&sc->sc_scan_chunk_to, mwx_scan_chunk_timeo, sc);
 	task_set(&sc->sc_scan_chunk_task, mwx_scan_chunk_task, sc, "mwx_scanchunk");
@@ -4876,13 +4890,14 @@ mwx_mcu_claim_seq(struct mwx_softc *sc, uint32_t cmd, bool waiting)
 	if (sc->sc_mcu_cookie != UINT64_MAX) {
 		for (unsigned i = 1; i < nitems(sc->sc_mcu_wait); i++) {
 			sc->sc_mcu_seq = sc->sc_mcu_seq % 15 + 1;
-            if(sc->sc_hop.enabled && sc->sc_mcu_seq>=MTK_HOP_OUT) continue;
+            if(sc->sc_hop.enabled && sc->sc_mcu_seq>=MTK_HOP_RECOVER) continue;
 			auto *w = &sc->sc_mcu_wait[sc->sc_mcu_seq];
 			if (w->mcu_busy)
 				continue;
 			old = w->mcu_m;
 			memset(w, 0, sizeof(*w));
 			w->mcu_cmd = cmd;
+            if(cmd==MCU_EXT_CMD_CHANNEL_SWITCH) w->startedUS=mwx_awdl_now();
 			w->mcu_cookie = ++sc->sc_mcu_cookie;
 			w->mcu_busy = true;
 			w->mcu_waiting = waiting;
@@ -5240,6 +5255,57 @@ static bool mwx_awdl_roc_command_result(mwx_softc *sc,const uint8_t *p,size_t n,
     return true;
 }
 
+// Reserved sequences have separate origins, including after a timeout.
+// Caller holds sc_awdl_lock. Neither helper enters a gate or transmits.
+static void mwx_home_confirm_locked(mwx_softc *sc,uint64_t now)
+{
+    auto &h=sc->sc_hop;
+    if(!h.uncertain) return;
+    if(now>=h.uncertainAt) h.stats.uncertainUS+=now-h.uncertainAt;
+    h.uncertain=false;
+    ++h.stats.recovered;
+}
+
+static void mwx_hop_observe_locked(mwx_softc *sc,uint8_t seq,uint8_t result,uint64_t now)
+{
+    auto &h=sc->sc_hop;
+    auto &d=h.stats;
+    if(seq<MTK_HOP_RECOVER || seq>MTK_HOP_RETRY || !h.issued[seq] || now<h.issued[seq]) {
+        ++d.malformed;
+        return;
+    }
+    const uint64_t us=now-h.issued[seq];
+    const uint64_t limit=seq==MTK_HOP_RECOVER ? 200000 : h.clock.budget_ms*1000u;
+    const bool current=h.active && h.expected==seq && !h.response;
+    const bool late=!current || us>=limit;
+    ++d.latency[mtk_wlan_hop_bucket(us)];
+    d.lastUS[seq]=us;
+    d.result[seq]=result;
+    d.switchUS=us;
+    if(us>d.maxUS) d.maxUS=us;
+    if(late) {
+        ++d.late;
+        d.lateUS=us;
+        d.lateResult=result;
+        d.lateSeq=seq;
+        if(us>d.lateMaxUS) d.lateMaxUS=us;
+    }
+    if(!result) { ++d.malformed; return; }
+    if(h.answered[seq]) return;
+    h.answered[seq]=true;
+    if(current) { h.received=now; h.response=result; }
+    if(!h.eligible || sc->sc_resetting || sc->sc_sys_suspended || sc->sc_detaching) return;
+    if(late) h.off=true;
+    if(mtk_wlan_hop_home_reply(seq,result)) {
+        h.proof=true;
+        if(!h.active && h.uncertain) {
+            mwx_home_confirm_locked(sc,now);
+            h.returned=sc->sc_awdl_scc_roc_left_at=now;
+            ++d.back;
+        }
+    }
+}
+
 void
 mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 {
@@ -5326,20 +5392,12 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 			break;
 		}
 
-        if(sc->sc_hop.enabled && rxd_seq>=MTK_HOP_OUT) {
+        if(sc->sc_hop.enabled && rxd_seq>=MTK_HOP_RECOVER) {
             const uint8_t result=(len<int(sizeof(*rxd)+8) ||
                 (rxd_option & MCU_UNI_CMD_UNSOLICITED_EVENT)) ? 0 :
                 mtk_wlan_hop_reply(rxd_eid,rxd_ext_eid,mtod(m,const uint8_t *),mbuf_len(m));
             IOLockLock(sc->sc_awdl_lock);
-            auto &h=sc->sc_hop;
-            if(!h.active || h.expected!=rxd_seq || h.response) ++h.stats.late;
-            else if(!result) ++h.stats.malformed;
-            else {
-                uint64_t ns;
-                absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
-                h.received=ns/1000;
-                h.response=result;
-            }
+            mwx_hop_observe_locked(sc,rxd_seq,result,mwx_awdl_now());
             IOLockUnlock(sc->sc_awdl_lock);
             break;
         }
@@ -5353,6 +5411,7 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		}
 		cmd = sc->sc_mcu_wait[rxd_seq].mcu_cmd;
 		cookie = sc->sc_mcu_wait[rxd_seq].mcu_cookie;
+        const uint64_t started=sc->sc_mcu_wait[rxd_seq].startedUS;
 		IOLockUnlock(mwx_txq_lock);
 
         // Save the scalar sample before handing the mbuf to a waiter.
@@ -5402,7 +5461,16 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
             auto &h=sc->sc_hop;
             h.stats.sample=format;
             h.calibrated=observed==1;
-            if(h.calibrated && !h.active) h.uncertain=false;
+            const uint64_t now=mwx_awdl_now();
+            if(started && now>=started) {
+                h.stats.calibrationUS=now-started;
+                if(now-started>h.stats.calibrationMaxUS) h.stats.calibrationMaxUS=now-started;
+                if(h.calibrated) h.stats.budgetMS=mtk_wlan_hop_budget(now-started);
+            }
+            if(h.calibrated && !h.active) {
+                h.eligible=false;
+                mwx_home_confirm_locked(sc,now);
+            }
             IOLockUnlock(sc->sc_awdl_lock);
         }
         if(gMwxHal) gMwxHal->mwxWakeup(&sc->sc_mcu_wait[rxd_seq]);
@@ -9902,6 +9970,7 @@ MtkMwx::detach(IOPCIDevice *device)
     com->sc_detaching = true;
     mwx_awdl_quiesce(com);
     timeout_del(&com->sc_reset_to);
+    timeout_del(&com->sc_hop_to);
     timeout_del(&com->sc_scan_to);
     timeout_del(&com->sc_scan_chunk_to);
     timeout_del(&com->sc_dma_to);
@@ -9910,6 +9979,7 @@ MtkMwx::detach(IOPCIDevice *device)
     if (taskQueueOwned) taskq_quiesce(systq);
     if (ifp->if_flags & IFF_RUNNING) mwx_stop(ifp);
     timeout_free(&com->sc_reset_to);
+    timeout_free(&com->sc_hop_to);
     timeout_free(&com->sc_scan_to);
     timeout_free(&com->sc_scan_chunk_to);
     timeout_free(&com->sc_dma_to);
@@ -11529,6 +11599,9 @@ static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     uint8_t infra,uint8_t channel,uint8_t center,uint32_t ms,MtkMwx::AwdlRocTiming *timing)
 {
     auto &h=sc->sc_hop;
+    // Called in the controller gate. Arm before enqueue, outside both
+    // locks. A visit must not start without its independent wake timer.
+    const bool armed=center && timeout_add_msec(&sc->sc_hop_to,10);
     IOLockLock(sc->sc_awdl_lock);
     const uint8_t blocked=mwx_hop_owner_locked(sc,epoch,infra);
     if(blocked) {
@@ -11555,7 +11628,7 @@ static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     auto d=mtk_wlan_hop_admit(r,now,h.returned,left);
     // taskq drops its lock before invoking the worker, which must acquire
     // sc_awdl_lock to consume the intent. Publish only after enqueue succeeds.
-    if(d.action==MTK_ROUTE_HOP && !task_add(sc->sc_nswq,&sc->sc_hop_task)) {
+    if(d.action==MTK_ROUTE_HOP && (!armed || !task_add(sc->sc_nswq,&sc->sc_hop_task))) {
         r.queue=true;
         d=mtk_wlan_hop_admit(r,now,h.returned,left);
     }
@@ -11574,7 +11647,13 @@ static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     h.cancel=false;
     h.epoch=epoch;
     h.center=center;
-    h.clock={now,ms,0};
+    h.clock={now,ms,0,uint8_t(h.stats.budgetMS ? h.stats.budgetMS : 40)};
+    h.proof=false;
+    h.eligible=h.watching=true;
+    h.watchGeneration=h.generation;
+    h.wakeDeadline=0;
+    memset(h.issued,0,sizeof(h.issued));
+    memset(h.answered,0,sizeof(h.answered));
     h.response=h.expected=h.txChannel=0;
     sc->sc_awdl_token_used[token]=now ? now : 1;
     sc->sc_awdl_roc.request(token,channel,now);
@@ -11629,6 +11708,7 @@ static void mwx_hop_worker(void *arg)
             sc->sc_awdl_native_session!=t.session || t.token!=r.token;
         const uint8_t prev=h.expected;
         const uint8_t action=lost ? (h.clock.phase ? MTK_HOP_UNCERTAIN : MTK_HOP_SKIP) :
+            h.proof ? MTK_HOP_HOME :
             mtk_wlan_hop_step(&h.clock,now,cancel,empty,h.pm,h.response);
         if(action==MTK_HOP_POLL) {
             IOLockUnlock(sc->sc_awdl_lock);
@@ -11636,16 +11716,11 @@ static void mwx_hop_worker(void *arg)
             continue;
         }
         if(prev) {
-            if(h.received>=h.sent && h.received) {
-                h.stats.switchUS=h.received-h.sent;
-                if(h.stats.switchUS>h.stats.maxUS) h.stats.maxUS=h.stats.switchUS;
-            }
-            if(!lost && (h.response!=1 ||
+            if(!lost && !h.proof && (h.response!=1 ||
                 (prev==MTK_HOP_OUT ? (action!=MTK_HOP_OPEN && !cancel) : action!=MTK_HOP_HOME))) {
                 if(!h.response) ++h.stats.timeouts;
-                else if(h.response==1) ++h.stats.late;
                 if(prev==MTK_HOP_OUT) ++h.stats.failed;
-                else ++h.stats.backFailed;
+                else if(prev!=MTK_HOP_RECOVER) ++h.stats.backFailed;
                 // No reuse after a lost response, even across AWDL sessions.
                 h.off=true;
             }
@@ -11661,8 +11736,14 @@ static void mwx_hop_worker(void *arg)
             h.txChannel=0;
             r.cancel();
         }
+        if(action==MTK_HOP_RECOVER) {
+            h.off=h.uncertain=true;
+            h.uncertainAt=now;
+            ++h.stats.recoverAttempts;
+        }
         if(action==MTK_HOP_SKIP || action==MTK_HOP_HOME || action==MTK_HOP_UNCERTAIN) {
             if(action==MTK_HOP_HOME) {
+                mwx_home_confirm_locked(sc,now);
                 ++h.stats.back;
                 sc->sc_awdl_scc_roc_left_at=now;
             } else if(action==MTK_HOP_SKIP) {
@@ -11670,24 +11751,29 @@ static void mwx_hop_worker(void *arg)
                 ++h.stats.skipped;
                 if(h.pm!=1) ++h.stats.pmFailed;
             } else {
+                if(!h.uncertain) h.uncertainAt=now;
+                if(!lost) ++h.stats.recoverFailed;
+                if(lost) h.eligible=false;
                 h.uncertain=true;
                 h.off=true;
             }
             if(cancel) ++h.stats.canceled;
             h.returned=now;
+            h.wakeDeadline=now+100000;
             h.active=false;
             IOLockUnlock(sc->sc_awdl_lock);
             return;
         }
-        const bool send=action==MTK_HOP_OUT || action==MTK_HOP_BACK || action==MTK_HOP_RETRY;
+        const bool send=action==MTK_HOP_RECOVER || action==MTK_HOP_OUT || action==MTK_HOP_BACK || action==MTK_HOP_RETRY;
         if(send) {
             h.expected=action;
-            h.sent=now;
+            h.issued[action]=h.sent=now;
             h.received=0;
         }
         IOLockUnlock(sc->sc_awdl_lock);
         if(send && mwx_hop_send(sc,action)) {
             IOLockLock(sc->sc_awdl_lock);
+            h.issued[action]=0;
             h.response=2;
             IOLockUnlock(sc->sc_awdl_lock);
         }
@@ -11913,6 +11999,39 @@ void MtkMwx::awdlInfraWakeIfIdle()
     mwx_set_infra_ps(com, false);
     ++com->sc_awdl_infra_ps_wakes;
     if (com->sc_ic.ic_join_diag.Active) ++com->sc_ic.ic_join_diag.InfraPSWakes;
+}
+
+// This timer runs on the controller workloop. A positive return permits
+// normal PM wake. Exhausted RF recovery must retire the lost association
+// rather than manufacture an ACK or issue TX on an unknown channel.
+static void mwx_home_watch(void *arg)
+{
+    auto *sc=static_cast<mwx_softc *>(arg);
+    if(sc->sc_detaching || sc->sc_resetting || sc->sc_sys_suspended ||
+       !(sc->sc_ic.ic_if.if_flags & IFF_RUNNING)) return;
+    IOLockLock(sc->sc_awdl_lock);
+    auto &h=sc->sc_hop;
+    if(h.watchGeneration!=h.generation) h.watching=false;
+    if(!h.watching) { IOLockUnlock(sc->sc_awdl_lock); return; }
+    const bool active=h.active, uncertain=h.uncertain;
+    const uint64_t generation=h.generation;
+    const bool expired=h.wakeDeadline && mwx_awdl_now()>=h.wakeDeadline;
+    const bool restart=!active && uncertain && expired && h.eligible;
+    if(restart) { h.eligible=h.watching=false; ++h.stats.linkRestarts; }
+    IOLockUnlock(sc->sc_awdl_lock);
+    if(restart) {
+        mwx_reset(sc);
+        return;
+    }
+    if(!uncertain && gMwxHal) gMwxHal->awdlInfraWakeIfIdle();
+    IOLockLock(sc->sc_awdl_lock);
+    // Retry a failed PM=0 enqueue independently of the frontend. Never
+    // wake a later ROC or another association on behalf of this visit.
+    if(!h.active && (!mwx_infra_ps(sc) || generation!=h.generation ||
+        (h.uncertain && !h.eligible))) h.watching=false;
+    const bool again=h.watching;
+    IOLockUnlock(sc->sc_awdl_lock);
+    if(again) timeout_add_msec(&sc->sc_hop_to,10);
 }
 
 static bool mwx_awdl_channel_allowed(mwx_softc *sc, uint8_t channel)
@@ -13147,7 +13266,10 @@ void MtkMwx::awdlPublishDiagnostics()
     if(!com || !com->sc_awdl_lock) return;
     mwx_awdl_tx_trace_publish(com,mwxController());
     IOLockLock(com->sc_awdl_lock);
-    const auto hs=com->sc_hop.stats;
+    auto hs=com->sc_hop.stats;
+    const uint64_t sampleAt=mwx_awdl_now();
+    if(com->sc_hop.uncertain && sampleAt>=com->sc_hop.uncertainAt)
+        hs.uncertainUS+=sampleAt-com->sc_hop.uncertainAt;
     const bool hopEnabled=com->sc_hop.enabled, hopActive=com->sc_hop.active;
     const bool hopOff=com->sc_hop.off, hopUnknown=com->sc_hop.uncertain;
     const bool hopReady=com->sc_hop.calibrated;
@@ -13270,6 +13392,33 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLHopBack",hs.back,64);
     mwxController()->setProperty("MTKAWDLHopFailed",hs.failed,64);
     mwxController()->setProperty("MTKAWDLHopBackFailed",hs.backFailed,64);
+    mwxController()->setProperty("MTKAWDLHopLateUS",hs.lateUS,64);
+    mwxController()->setProperty("MTKAWDLHopLateMaxUS",hs.lateMaxUS,64);
+    mwxController()->setProperty("MTKAWDLHopLateResult",hs.lateResult,64);
+    mwxController()->setProperty("MTKAWDLHopLateSeq",hs.lateSeq,64);
+    mwxController()->setProperty("MTKAWDLHopCalibrationUS",hs.calibrationUS,64);
+    mwxController()->setProperty("MTKAWDLHopCalibrationMaxUS",hs.calibrationMaxUS,64);
+    mwxController()->setProperty("MTKAWDLHopBudgetMS",hs.budgetMS,64);
+    mwxController()->setProperty("MTKAWDLHopRecoverAttempts",hs.recoverAttempts,64);
+    mwxController()->setProperty("MTKAWDLHopRecovered",hs.recovered,64);
+    mwxController()->setProperty("MTKAWDLHopRecoverFailed",hs.recoverFailed,64);
+    mwxController()->setProperty("MTKAWDLHopUncertainMS",hs.uncertainUS/1000,64);
+    mwxController()->setProperty("MTKAWDLHopLinkRestarts",hs.linkRestarts,64);
+    mwxController()->setProperty("MTKAWDLHopRecoverUS",hs.lastUS[12],64);
+    mwxController()->setProperty("MTKAWDLHopRecoverResult",hs.result[12],64);
+    mwxController()->setProperty("MTKAWDLHopOutUS",hs.lastUS[13],64);
+    mwxController()->setProperty("MTKAWDLHopOutResult",hs.result[13],64);
+    mwxController()->setProperty("MTKAWDLHopBackUS",hs.lastUS[14],64);
+    mwxController()->setProperty("MTKAWDLHopBackResult",hs.result[14],64);
+    mwxController()->setProperty("MTKAWDLHopRetryUS",hs.lastUS[15],64);
+    mwxController()->setProperty("MTKAWDLHopRetryResult",hs.result[15],64);
+    mwxController()->setProperty("MTKAWDLHopLatencyLt10MS",hs.latency[0],64);
+    mwxController()->setProperty("MTKAWDLHopLatency10To20MS",hs.latency[1],64);
+    mwxController()->setProperty("MTKAWDLHopLatency20To40MS",hs.latency[2],64);
+    mwxController()->setProperty("MTKAWDLHopLatency40To80MS",hs.latency[3],64);
+    mwxController()->setProperty("MTKAWDLHopLatency80To120MS",hs.latency[4],64);
+    mwxController()->setProperty("MTKAWDLHopLatency120To200MS",hs.latency[5],64);
+    mwxController()->setProperty("MTKAWDLHopLatencyGe200MS",hs.latency[6],64);
     mwxController()->setProperty("MTKAWDLHopLate",hs.late,64);
     mwxController()->setProperty("MTKAWDLHopMalformed",hs.malformed,64);
     mwxController()->setProperty("MTKAWDLHopSwitchUS",hs.switchUS,64);

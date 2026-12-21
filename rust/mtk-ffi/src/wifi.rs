@@ -882,6 +882,7 @@ pub unsafe extern "C" fn mtk_wlan_hop_step(
 fn hop_contract() {
     assert_eq!(core::mem::size_of::<hop::Clock>(), 16);
     assert_eq!(core::mem::offset_of!(hop::Clock, phase), 12);
+    assert_eq!(core::mem::offset_of!(hop::Clock, budget_ms), 13);
     let mut b = [0u8; 76];
     assert!(unsafe { mtk_wlan_hop_build(&mut b, 44, 2, 42, 2) });
     assert_eq!(
@@ -920,4 +921,19 @@ fn admission_contract() {
     };
     let d = mtk_wlan_hop_admit(r, 100, 0, 0);
     assert_eq!((d.action, d.reason), (hop::ROC, 19));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_budget(us: u64) -> u8 {
+    hop::budget(us)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_bucket(us: u64) -> u8 {
+    hop::bucket(us)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_home_reply(seq: u8, status: u8) -> bool {
+    hop::home_reply(seq, status)
 }

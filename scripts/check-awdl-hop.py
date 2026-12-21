@@ -61,7 +61,7 @@ if 'MTK_ROUTE_ROC' not in reserve or 'mtk_wlan_hop_admit' not in body('mwx_hop_d
     errors.append('missing Rust admission or ROC route')
 if errors:
     raise SystemExit('\n'.join(errors))
-for fn in ['awdlInfraSleep','mwx_hop_refused_locked','mwx_hop_hold_locked',
+for fn in ['mwx_home_watch','mwx_home_confirm_locked','mwx_hop_observe_locked','awdlInfraSleep','mwx_hop_refused_locked','mwx_hop_hold_locked',
            'mwx_hop_advertised','mwx_hop_owner_locked','mwx_hop_inputs_locked','mwx_hop_worker','mwx_hop_center','mwx_hop_ready_locked','mwx_hop_dispatch',
            'mwx_hop_send','mwx_dma_tx_enqueue','mwx_dma_tx_enqueue_locked','mwx_mcu_alloc_msg']:
     check(fn)
@@ -75,8 +75,10 @@ prefix = ring.split('if(directSeq)')[0]
 fast = re.search(r'if\(directSeq\)\s*\{([^{}]*)\}',ring)
 if not fast or 'return rv;' not in fast[1] or re.search(wait+r'\s*\(',prefix+fast[1]):
     errors.append('lost direct queue fast path')
-if 'NULL,seq)' not in body('mwx_hop_send') or 'sc_mcu_seq>=MTK_HOP_OUT' not in body('mwx_mcu_claim_seq'):
+if 'NULL,seq)' not in body('mwx_hop_send') or 'sc_mcu_seq>=MTK_HOP_RECOVER' not in body('mwx_mcu_claim_seq'):
     errors.append('lost sequence isolation')
+if 'rxd_seq>=MTK_HOP_RECOVER' not in body('mwx_mcu_rx_event') or 'MTK_HOP_RECOVER' not in body('mwx_hop_worker'):
+    errors.append('missing recovery isolation')
 if errors:
     raise SystemExit('\n'.join(errors))
-print("RA80O admission, lock and wait checks PASS")
+print("RA80P recovery, admission, lock and wait checks PASS")

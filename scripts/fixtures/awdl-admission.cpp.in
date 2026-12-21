@@ -23,6 +23,7 @@ struct MtkMwx {
     mwx_softc *com;
     @TIMING@
     uint8_t awdlInfraChannel();
+    void awdlInfraWakeIfIdle();
     void awdlInfraSleep(uint8_t);
     IOReturn awdlReserve(uint8_t,uint32_t,AwdlRocTiming *);
     IOReturn baseline(uint8_t,uint32_t,AwdlRocTiming *);
@@ -35,7 +36,7 @@ struct ieee80211com {
     struct { int if_flags=IFF_RUNNING|IFF_UP; } ic_if;
     int ic_channels[166]={};
     struct Node { int *ni_chan; bool ni_port_valid; } bss, *ic_bss;
-    struct { int Active, ROCRefused, InfraPSRefused, InfraPSSleeps; uint64_t InfraPSAtUS; } ic_join_diag;
+    struct { int Active, ROCRefused, InfraPSRefused, InfraPSSleeps, InfraPSWakes; uint64_t InfraPSAtUS; } ic_join_diag;
 };
 unsigned ieee80211_chan2ieee(ieee80211com*,int *c) { return *c; }
 struct mwx_softc {
@@ -58,6 +59,7 @@ struct mwx_softc {
     MtkMwx::AwdlRocTiming sc_awdl_roc_timing;
     struct { bool band2g,wide; } sc_awdl_tx_status;
     struct { uint8_t idx=2; struct { struct { int *ni_chan; } ni; } vif_mn; } sc_awdl_vif;
+    int sc_hop_to;
     @FIELDS@
 };
 int held, mwx_txq_lock=1, queued, sent, pm, excluded, failSend;
@@ -72,23 +74,51 @@ bool mwx_awdl_offchan_enabled() { return true; }
 bool mwx_awdl_channel_allowed(mwx_softc*,uint8_t c) { return c!=excluded; }
 uint8_t mwx_awdl_center80(mwx_softc*,uint8_t) { return 42; }
 bool mwx_awdl_infra_tuning(mwx_softc*,uint8_t,uint8_t&,uint8_t&) { return false; }
-int mwx_awdl_infra_pm(mwx_softc*,bool sleep) { assert(!held && sleep); ++pm; return 0; }
+MtkMwx *gMwxHal;
+int wakes, restarts, mode;
+int timeout_add_msec(int*,int) { assert(!held); return 1; }
+void mwx_reset(mwx_softc *s) { assert(!held && s->sc_hop.uncertain); ++restarts; }
+int task_del(int,task*) { return 0; }
+int mwx_awdl_infra_pm(mwx_softc *s,bool sleep) {
+    assert(!held && !s->sc_hop.uncertain);
+    if(sleep) ++pm; else ++wakes;
+    return 0;
+}
 int mwx_awdl_abort(mwx_softc*) { assert(!held); return 0; }
 int task_add(int,task*) { assert(held==2); if(queueOK) ++queued; return queueOK; }
 int mwx_mcu_send_msg(mwx_softc *s,int cmd,uint8_t *p,size_t n,void*) {
     assert(!held && !queued && !s->sc_hop.active && cmd==0x00020027 && n==sizeof(wire));
     memcpy(wire,p,n); ++sent; return failSend;
 }
-void IOSleep(int ms) { assert(!held && ms==1 && stamp<500000); stamp+=1000; }
+static void mwx_hop_observe_locked(mwx_softc*,uint8_t,uint8_t,uint64_t);
+uint64_t due[16];
+uint8_t response[16];
+void IOSleep(int ms) {
+    assert(!held && ms==1 && stamp<1500000);
+    stamp+=1000;
+    for(int i=12;i<=15;++i) if(due[i] && stamp>=due[i]) {
+        IOLockLock(2);
+        mwx_hop_observe_locked(gMwxHal->com,i,response[i],stamp);
+        IOLockUnlock(2);
+        due[i]=0;
+    }
+}
 int mwx_hop_send(mwx_softc *s,uint8_t seq) {
-    assert(!held && s->sc_hop.pm==1 && (seq==13 || seq==14));
-    s->sc_hop.received=++stamp; s->sc_hop.response=1; return 0;
+    assert(!held && s->sc_hop.pm==1);
+    if(!mode) { s->sc_hop.received=++stamp; s->sc_hop.response=1; return 0; }
+    // Base-3 digits represent loss, positive or negative. Recovery replies
+    // arrive after all three original command deadlines.
+    int d=mode-1;
+    for(int i=12;i<seq;++i) d/=3;
+    response[seq]=d%3;
+    if(response[seq]) due[seq]=stamp+(seq==13 ? 50000 : seq==14 ? 80000 : seq==15 ? 120000 : 150000);
+    return 0;
 }
 static bool mwx_awdl_current(mwx_softc *,uint32_t);
 @HAL@
 @BASELINE@
 void setup(mwx_softc &s,bool transfer) {
-    s={};
+    s={}; wakes=restarts=0; memset(due,0,sizeof(due));
     stamp=200000;
     queued=sent=pm=excluded=failSend=0; queueOK=true;
     auto &ic=s.sc_ic;
@@ -102,7 +132,7 @@ void setup(mwx_softc &s,bool transfer) {
 }
 int main() {
     mwx_softc s={};
-    MtkMwx m{&s};
+    MtkMwx m{&s}; gMwxHal=&m;
     MtkMwx::AwdlRocTiming t={};
     auto &h=s.sc_hop;
     auto &ic=s.sc_ic;
@@ -195,5 +225,60 @@ int main() {
     h.active=false; *ic.bss.ni_chan=44;
     assert(m.awdlReserve(44,87,&t)==kIOReturnNotPermitted && s.sc_awdl_scc_roc_refused==1);
     assert(!held && !pm && !sent && !queued && !s.sc_awdl_calls && !s.sc_awdl_busy);
+    for(mode=1;mode<=81;++mode) {
+        setup(s,true);
+        m.awdlInfraSleep(44); stamp+=2000;
+        assert(m.awdlReserve(44,87,&t)==0);
+        h.pm=1;
+        mwx_hop_worker(&s);
+        queued=0;
+        for(int i=0;i<110;++i) {
+            IOSleep(1);
+            if(i%10==9 && !restarts) mwx_home_watch(&s);
+        }
+        assert(!held && !h.active && !h.stats.out && h.off && stamp<1200000);
+        int n=mode-1;
+        bool proof=n%3==1 || n/9%3==1 || n/27%3==1;
+        if(n/3%3) assert(h.stats.lastUS[13]==50000);
+        if(n/9%3) assert(h.stats.lastUS[14]==80000);
+        if(n/27%3 && h.issued[15]) assert(h.stats.lastUS[15]==120000);
+        if(!proof) {
+            assert(restarts==1 && !wakes && h.uncertain && h.stats.recoverFailed==1);
+            // Model a subsequent confirmed ordinary reassociation, never
+            // turn an exhausted retry into synthetic home evidence.
+            s.ps=false;
+            mwx_home_confirm_locked(&s,stamp);
+        } else {
+            assert(!restarts && wakes==1 && !s.ps && !h.uncertain && h.stats.back==1);
+        }
+        assert(!h.uncertain && !s.ps);
+        m.awdlInfraSleep(44); stamp+=2000;
+        assert(m.awdlReserve(44,87,&t)==0 && sent==1 && h.stats.rocFallback==1);
+    }
+    // The worker has retired after complete loss. A late OUT is not
+    // evidence of home. A single valid late return wins before escalation.
+    for(int seq : {12,14,15}) {
+        mode=1;
+        setup(s,true);
+        m.awdlInfraSleep(44); stamp+=2000;
+        assert(m.awdlReserve(44,87,&t)==0);
+        h.pm=1;
+        mwx_hop_worker(&s);
+        assert(h.uncertain && !h.active && s.ps && h.stats.recoverAttempts==1);
+        stamp+=50000;
+        IOLockLock(2);
+        mwx_hop_observe_locked(&s,13,1,stamp);
+        mwx_hop_observe_locked(&s,seq,0,stamp);
+        assert(h.uncertain && !h.proof);
+        mwx_hop_observe_locked(&s,seq,1,stamp);
+        mwx_hop_observe_locked(&s,seq,1,stamp);
+        IOLockUnlock(2);
+        mwx_home_watch(&s);
+        assert(!s.ps && !h.uncertain && h.off && !restarts && wakes==1);
+        assert(h.stats.recovered==1 && h.stats.back==1 && h.stats.lateResult==1);
+        assert(h.stats.lateSeq==unsigned(seq) && h.stats.lateUS==stamp-h.issued[seq]);
+    }
+    puts("RA80P post-retirement late recovery and duplicate suppression PASS");
+    puts("RA80P 81 reply combinations, late RX, PM wake, escalation and ROC PASS");
     puts("RA80O A/B, dispatch, same-call ROC, PM, timing, ownership and SCC PASS");
 }

@@ -1240,8 +1240,7 @@ void AirportMtkWlan::disableAdapter(IONetworkInterface *netif)
 {
 #ifdef MTK_NATIVE_AWDL
     if(awdlInterface) {
-        apple80211_awdl_sync_enabled disabled={APPLE80211_VERSION,0,0};
-        awdlInterface->setAWDL_SYNC_ENABLED(&disabled);
+        awdlInterface->controllerSyncOff(true);
     }
 #endif
     watchdogTimer->cancelTimeout();
@@ -1517,8 +1516,7 @@ SInt32 AirportMtkWlan::enableVirtualInterface(IO80211VirtualInterface *interface
 SInt32 AirportMtkWlan::disableVirtualInterface(IO80211VirtualInterface *interface)
 {
     if(!interface || interface!=awdlInterface || awdlStopping) return kIOReturnUnsupported;
-    apple80211_awdl_sync_enabled disabled={APPLE80211_VERSION,0,0};
-    awdlInterface->setAWDL_SYNC_ENABLED(&disabled);
+    awdlInterface->controllerSyncOff(false);
     return awdlInterface->setInterfaceEnable(false);
 }
 IOReturn AirportMtkWlan::createAwdlInterfaceRequest(apple80211_virt_if_create_data *data)

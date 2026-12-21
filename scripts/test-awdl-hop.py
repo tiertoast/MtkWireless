@@ -11,6 +11,7 @@ def extract(start,end):
     return src[a:src.index(end,a)]
 
 fields=extract('    struct task sc_hop_task;', '    MtkMwx::AwdlRocTiming sc_awdl_roc_timing;')
+observe=extract('static void mwx_home_confirm_locked(', 'void\nmwx_mcu_rx_event(')
 worker=extract('static void mwx_hop_worker(void *arg)', 'uint8_t MtkMwx::awdlVht80Channels(')
 program=r'''
 #include <cassert>
@@ -50,7 +51,7 @@ void IOSleep(int ms) {
 }
 int mwx_hop_send(mwx_softc *sc,uint8_t seq) {
     assert(!held && !sc->sc_awdl_roc.granted && !sc->sc_hop.txChannel);
-    assert(seq==13+sends && sends<3);
+    assert(seq==(sends==3 ? 12 : 13+sends) && sends<4);
     ++sends;
     auto &h=sc->sc_hop;
     if(scenario==1 && seq==13) return 1;
@@ -63,14 +64,14 @@ int mwx_hop_send(mwx_softc *sc,uint8_t seq) {
     h.response=1;
     return 0;
 }
-''' + worker + r'''
+''' + observe.split("static void mwx_hop_observe_locked")[0] + worker + r'''
 int main() {
     for(scenario=0; scenario<12; ++scenario) {
         mwx_softc sc={};
         auto &h=sc.sc_hop;
         h.active=true;
         h.pm=scenario==10 ? 2 : 1;
-        h.clock={1,20,0};
+        h.clock={1,20,0,40};
         sc.sc_awdl_roc_timing={1,0,9,44};
         sc.sc_awdl_roc.request(9,44,1);
         sc.sc_txwi.mt_inuse=scenario==9 || scenario==11;
@@ -82,7 +83,7 @@ int main() {
         switch(scenario) {
         case 0: case 9: assert(d.out && d.back && !h.off && sends==2 && stamp>=20000); break;
         case 1: case 2: assert(!d.out && d.failed && h.off && d.back && sends==2); break;
-        case 3: assert(d.out && !d.back && d.backFailed==2 && h.uncertain && sends==3); break;
+        case 3: assert(d.out && !d.back && d.backFailed==2 && h.uncertain && sends==4 && d.recoverFailed==1); break;
         case 4: assert(d.backFailed==1 && d.back && h.off && !h.uncertain && sends==3); break;
         case 5: case 7: assert(d.canceled && d.out && d.back && stamp<20000); break;
         case 6: assert(h.uncertain && !d.back && sends==1); break;
@@ -135,7 +136,7 @@ hal='\n'.join([
     extract('static uint8_t mwx_awdl_infra_channel(mwx_softc *sc)\n{','// Callers hold the controller gate and AWDL lock.'),
     extract('static const uint32_t mwxAwdlOffChannelMaxMs =',';',)+';',
     extract('static uint8_t mwx_awdl_vht80_bit(uint8_t channel)\n{','static int mwx_hop_send('),
-    worker, extract('void MtkMwx::awdlInfraSleep(', 'void MtkMwx::awdlInfraWakeIfIdle('),
+    observe, worker, extract('void MtkMwx::awdlInfraSleep(', 'static bool mwx_awdl_channel_allowed('),
     extract(start,end),
 ])
 if '--ra80l' in sys.argv:
@@ -155,4 +156,84 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run(['clang++','-std=c++14','-Wall','-Wextra','-fsanitize=address,undefined',
                     '-Ikext/include','-Ikext/Wifi','-Ikext/Wifi/vendor/include',
                     cpp,lib/'debug/libmtk_ffi.a','-o',exe],cwd=root,check=True)
+    subprocess.run([exe],check=True)
+
+# Use the actual frontend's session-loss branch. An explicit OFF is not
+# permission to revive a native session. An intact ON gets a finite ticket.
+frontend=root/'kext/Wifi/vendor/AirportMtkWlan/AirportMtkAwdlInterface.cpp'
+src=frontend.read_text()
+stop=extract('void AirportMtkAwdlInterface::recordServiceStop(', 'IOReturn AirportMtkAwdlInterface::setSync(')
+service=extract('void AirportMtkAwdlInterface::serviceInGate()', '    // A live control transaction')
+limit=next(line for line in frontend.with_suffix('.hpp').read_text().splitlines()
+           if 'static constexpr uint64_t kSyncRecoveryMaxUS' in line)
+program=r'''
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+struct MtkMwx {
+    struct AwdlSyncSnapshot { uint64_t session,epoch; bool attached,wantedUp; };
+    bool live=true;
+    AwdlSyncSnapshot snapshot{1,2,true,true};
+    void awdlSyncSnapshot(AwdlSyncSnapshot &out) { out=snapshot; }
+    bool awdlIsEnabled() { return live; }
+    void awdlInfraWakeIfIdle() {}
+};
+struct AirportMtkAwdlInterface {
+    MtkMwx *hal;
+    bool enabled=true,stopping=false,trafficActive=false,trafficPeerInstalled=false;
+    uint64_t txSession=1,serviceTicks=0,serviceStops=0,syncRequestGeneration=1,syncDeferred=0;
+    int discoveryTxPeers[1],addbaPending[1],txBa[1],installedTrafficPeer[1],queue[1];
+    unsigned requestedChannel=0,grantedChannel=0,requestDeadline=0,queueCount=0,queueHead=0;
+    enum { kDataQueueSize=1, kIOReturnNotReady=1 };
+    struct SyncEnable {
+        enum { None, Recovery };
+        int phase=None,attempts=0,rebinds=0;
+        uint64_t generation=1,acceptedAtUS=0,deadlineUS=0,epoch=0;
+        bool deferred=false;
+    } syncEnable;
+    bool syncOwner=false,scheduled=false;
+    struct { void holdClock(int){} void discardControls(){} } state;
+    struct { bool open=false; void reset(){} } awTimeline;
+    struct Timer { void cancelTimeout(){} } t,*timer=&t;
+    void notifyAvailabilityWindowEnd(uint64_t){}
+    void resetForwardAdmission(){}
+    void invalidateDataRxAdmission(){}
+    void resetDataPeers(){}
+    void mbuf_freem(int){}
+    void publishSyncStatus(int,const char*){}
+    void scheduleSyncEnable(){ scheduled=true; }
+    uint64_t awdlNow(){return 151000000;}
+    unsigned reason=0;
+    void setProperty(const char *key,uint64_t v,int=0){
+        if(!strcmp(key,"MTKAWDLServiceStopReason")) reason=v;
+    }
+    void recordServiceStop(unsigned);
+    void serviceInGate();
+''' + limit + '\n};\n' + stop + service + r'''
+}
+int main(){
+    for(int mode=0;mode<4;++mode){
+        MtkMwx hal;
+        AirportMtkAwdlInterface f{};
+        f.hal=&hal;
+        for(int i=0;i<1000;++i) f.serviceInGate();
+        assert(f.enabled && f.serviceTicks==1000 && !f.serviceStops);
+        if(mode==0) hal.live=false;
+        if(mode==1) hal.snapshot.session=2;
+        if(mode==2) { hal.live=false; f.syncEnable.generation++; }
+        if(mode==3) { f.recordServiceStop(1); f.enabled=false; }
+        f.serviceInGate();
+        assert(!f.enabled && f.serviceStops==1 && f.scheduled==(mode<2));
+        assert(f.reason==(mode==3 ? 1u : mode==1 ? 7u : 6u));
+        if(f.scheduled) assert(f.syncEnable.deadlineUS==166000000);
+    }
+    puts("RA80P frontend live, loss, rebind, supersession and OFF PASS");
+}
+'''
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/'service.cpp'
+    cpp.write_text(program)
+    exe=cpp.with_suffix('')
+    subprocess.run(['clang++','-std=c++14','-fsanitize=address,undefined',cpp,'-o',exe],check=True)
     subprocess.run([exe],check=True)

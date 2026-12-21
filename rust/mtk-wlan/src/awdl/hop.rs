@@ -2,6 +2,7 @@
 use mtk_common::{Error, Reader, Result, Writer};
 
 pub const SIZE: usize = 76;
+pub const RECOVER: u8 = 12;
 pub const OUT: u8 = 13;
 pub const BACK: u8 = 14;
 pub const RETRY: u8 = 15;
@@ -164,6 +165,7 @@ pub struct Clock {
     pub since: u64,
     pub dwell_ms: u32,
     pub phase: u8,
+    pub budget_ms: u8,
 }
 
 pub const POLL: u8 = 0;
@@ -177,6 +179,22 @@ pub fn stale(now: u64, queued: u64) -> bool {
     now < queued || now.saturating_sub(queued) >= 25_000
 }
 
+/// Use the ordinary BSS command as a scale, not a guarantee of RF latency.
+pub fn budget(cal_us: u64) -> u8 {
+    cal_us.saturating_mul(4).div_ceil(1000).clamp(40, 200) as u8
+}
+
+pub fn bucket(us: u64) -> u8 {
+    [10_000, 20_000, 40_000, 80_000, 120_000, 200_000]
+        .iter()
+        .filter(|&&edge| us >= edge)
+        .count() as u8
+}
+
+pub fn home_reply(seq: u8, status: u8) -> bool {
+    status == 1 && matches!(seq, BACK | RETRY | RECOVER)
+}
+
 impl Clock {
     fn enter(&mut self, now: u64, phase: u8, action: u8) -> u8 {
         self.since = now;
@@ -188,7 +206,12 @@ impl Clock {
     /// A canceled departure still needs an ordered return, even without a reply.
     pub fn step(&mut self, now: u64, cancel: bool, empty: bool, pm: u8, response: u8) -> u8 {
         let age = now.saturating_sub(self.since);
-        let expired = age >= 40_000 || now < self.since;
+        let limit = if self.phase == RECOVER {
+            200
+        } else {
+            self.budget_ms.clamp(40, 200)
+        };
+        let expired = age >= u64::from(limit) * 1000 || now < self.since;
         match self.phase {
             0 => {
                 if cancel || pm > 1 || stale(now, self.since) || self.dwell_ms == 0 {
@@ -218,13 +241,16 @@ impl Clock {
                     return self.enter(now, BACK, BACK);
                 }
             }
-            BACK | RETRY => {
-                if !expired && response == 1 {
+            BACK | RETRY | RECOVER => {
+                if response == 1 {
                     return HOME;
                 }
                 if expired || response > 1 {
-                    if self.phase == RETRY {
+                    if self.phase == RECOVER {
                         return UNCERTAIN;
+                    }
+                    if self.phase == RETRY {
+                        return self.enter(now, RECOVER, RECOVER);
                     }
                     return self.enter(now, RETRY, RETRY);
                 }
@@ -289,6 +315,7 @@ mod tests {
             since: 1,
             dwell_ms: 999,
             phase: 0,
+            budget_ms: 0,
         }
     }
 
@@ -316,7 +343,7 @@ mod tests {
         assert_eq!(c.step(2, false, true, 1, 0), OUT);
         assert_eq!(c.step(40002, false, true, 1, 1), BACK);
         assert_eq!(c.step(80002, false, true, 1, 0), RETRY);
-        assert_eq!(c.step(120002, false, true, 1, 1), UNCERTAIN);
+        assert_eq!(c.step(120002, false, true, 1, 1), HOME);
     }
 
     #[test]
@@ -417,6 +444,60 @@ mod admission_tests {
             assert_eq!(d.delay_us as u64, 100_000 - delta);
             assert_eq!(rested(now, event), delta == 100_000);
             assert_eq!(settled(now, event), delta >= 3_000);
+        }
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_recovery() {
+        assert_eq!(budget(1), 40);
+        assert_eq!(budget(20_001), 81);
+        assert_eq!(budget(u64::MAX), 200);
+        assert_eq!(bucket(40_000), 3);
+        for seq in 0..=255 {
+            for result in 0..=2 {
+                assert_eq!(
+                    home_reply(seq, result),
+                    result == 1 && matches!(seq, 12 | 14 | 15)
+                );
+            }
+        }
+        // Every combination of lost, negative and positive replies,
+        // sampled on both sides of each deadline. Never infer home from time.
+        for ms in 40..=200 {
+            for mut pattern in 0..625 {
+                let mut c = Clock {
+                    phase: OUT,
+                    budget_ms: ms,
+                    dwell_ms: 300,
+                    ..Default::default()
+                };
+                let mut now = 0;
+                let mut confirmed = false;
+                let mut finished = false;
+                for _ in 0..4 {
+                    let before = c.phase;
+                    let limit = if before == RECOVER { 200 } else { ms as u64 };
+                    let event = pattern % 5;
+                    pattern /= 5;
+                    let status = [0, 1, 2, 1, 2][event];
+                    now += limit * 1000 - u64::from(event == 1 || event == 2);
+                    confirmed |= home_reply(before, status);
+                    let action = c.step(now, true, true, 1, status);
+                    if action == HOME || action == UNCERTAIN {
+                        assert_eq!(action == HOME, confirmed);
+                        assert!(now <= 800_000);
+                        finished = true;
+                        break;
+                    }
+                    assert!(matches!(action, BACK | RETRY | RECOVER));
+                }
+                assert!(finished);
+            }
         }
     }
 }

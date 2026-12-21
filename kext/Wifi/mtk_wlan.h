@@ -87,13 +87,16 @@ mtk_wlan_hop_decision mtk_wlan_hop_admit(mtk_wlan_hop_refusals, uint64_t, uint64
 typedef struct {
     uint64_t since;
     uint32_t dwell_ms;
-    uint8_t phase;
+    uint8_t phase, budget_ms;
 } mtk_wlan_hop_clock;
 enum {
     MTK_HOP_POLL=0, MTK_HOP_OPEN=1, MTK_HOP_CLOSE=2, MTK_HOP_SKIP=3,
     MTK_HOP_HOME=4, MTK_HOP_UNCERTAIN=5,
-    MTK_HOP_OUT=13, MTK_HOP_BACK=14, MTK_HOP_RETRY=15
+    MTK_HOP_RECOVER=12, MTK_HOP_OUT=13, MTK_HOP_BACK=14, MTK_HOP_RETRY=15
 };
+uint8_t mtk_wlan_hop_budget(uint64_t);
+uint8_t mtk_wlan_hop_bucket(uint64_t);
+bool mtk_wlan_hop_home_reply(uint8_t, uint8_t);
 uint8_t mtk_wlan_hop_center(uint8_t, uint8_t, uint8_t);
 bool mtk_wlan_hop_stale(uint64_t, uint64_t);
 bool mtk_wlan_hop_settled(uint64_t, uint64_t);
