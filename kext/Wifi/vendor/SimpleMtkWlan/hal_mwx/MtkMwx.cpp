@@ -556,6 +556,8 @@ struct mwx_softc {
     struct {
         bool enabled, calibrated, active, cancel, off, uncertain, preferRoc;
         uint8_t expected, response, pm, center, txChannel;
+        // RA80Q: firmware switch reason for the visit and for the return.
+        uint8_t outReason, backReason;
         uint32_t epoch;
         uint64_t generation, returned, sent, received;
         uint8_t outbound[76], inbound[76];
@@ -3085,6 +3087,17 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
     int direct=1;
     if(!PE_parse_boot_argn("amtk_awdl_hop",&direct,sizeof(direct))) direct=1;
     sc->sc_hop.enabled=direct==1 && sc->sc_hwtype==MWX_HW_MT7922;
+    // RA80Q: a normal switch (0) recalibrates DPD each time (82-480 ms on
+    // RA80P). Visit with mt76's off-channel reason (9, bypass DPD); return
+    // with the normal one so the home channel keeps a calibrated TX path.
+    // amtk_awdl_hop_out / amtk_awdl_hop_back: 0, 4 (MCC) or 9.
+    int outReason=CH_SWITCH_SCAN_BYPASS_DPD, backReason=CH_SWITCH_NORMAL;
+    if(!PE_parse_boot_argn("amtk_awdl_hop_out",&outReason,sizeof(outReason)) ||
+       outReason<0 || outReason>255 || !mtk_wlan_hop_reason_ok(uint8_t(outReason))) outReason=CH_SWITCH_SCAN_BYPASS_DPD;
+    if(!PE_parse_boot_argn("amtk_awdl_hop_back",&backReason,sizeof(backReason)) ||
+       backReason<0 || backReason>255 || !mtk_wlan_hop_reason_ok(uint8_t(backReason))) backReason=CH_SWITCH_NORMAL;
+    sc->sc_hop.outReason=uint8_t(outReason);
+    sc->sc_hop.backReason=uint8_t(backReason);
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
 
@@ -11619,8 +11632,8 @@ static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     r.width=width>CMD_CBW_80MHZ;
     r.block=!center;
     r.streams=streams<1 || streams>2;
-    r.outbound=!mtk_wlan_hop_build(&h.outbound,channel,CMD_CBW_80MHZ,center,streams);
-    r.inbound=!mtk_wlan_hop_build(&h.inbound,infra,width,width ? sc->sc_bss_center : infra,streams);
+    r.outbound=!mtk_wlan_hop_build(&h.outbound,channel,CMD_CBW_80MHZ,center,streams,h.outReason);
+    r.inbound=!mtk_wlan_hop_build(&h.inbound,infra,width,width ? sc->sc_bss_center : infra,streams,h.backReason);
     r.previous_skip=h.preferRoc;
     r.pm_negative=h.pm==2;
     auto &left=sc->sc_awdl_scc_roc_left_at;
@@ -13349,6 +13362,8 @@ void MtkMwx::awdlPublishDiagnostics()
         radio.granted ? (observed<radio.deadline ? "granted" : "grant-expired") : "idle";
     mwxController()->setProperty("MTKAWDLROCState",state);
     mwxController()->setProperty("MTKAWDLHopEnabled",hopEnabled);
+    mwxController()->setProperty("MTKAWDLHopOutReason",uint64_t(com->sc_hop.outReason),32);
+    mwxController()->setProperty("MTKAWDLHopBackReason",uint64_t(com->sc_hop.backReason),32);
     mwxController()->setProperty("MTKAWDLHopActive",hopActive);
     mwxController()->setProperty("MTKAWDLHopOff",hopOff);
     mwxController()->setProperty("MTKAWDLHopUncertain",hopUnknown);

@@ -835,6 +835,11 @@ pub extern "C" fn mtk_wlan_hop_settled(now: u64, left: u64) -> bool {
     hop::settled(now, left)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_reason_ok(reason: u8) -> bool {
+    hop::reason_ok(reason)
+}
+
 /// # Safety
 /// Caller owns a writable array of exactly 76 bytes.
 #[unsafe(no_mangle)]
@@ -844,11 +849,12 @@ pub unsafe extern "C" fn mtk_wlan_hop_build(
     width: u8,
     center: u8,
     streams: u8,
+    reason: u8,
 ) -> bool {
     let Some(buf) = (unsafe { buf.as_mut() }) else {
         return false;
     };
-    hop::request(buf, primary, width, center, streams).is_ok()
+    hop::request(buf, primary, width, center, streams, reason).is_ok()
 }
 
 /// # Safety
@@ -884,7 +890,9 @@ fn hop_contract() {
     assert_eq!(core::mem::offset_of!(hop::Clock, phase), 12);
     assert_eq!(core::mem::offset_of!(hop::Clock, budget_ms), 13);
     let mut b = [0u8; 76];
-    assert!(unsafe { mtk_wlan_hop_build(&mut b, 44, 2, 42, 2) });
+    assert!(unsafe { mtk_wlan_hop_build(&mut b, 44, 2, 42, 2, 9) });
+    assert_eq!(b[5], 9);
+    assert!(!unsafe { mtk_wlan_hop_build(&mut b, 44, 2, 42, 2, 1) });
     assert_eq!(
         unsafe { mtk_wlan_hop_reply(237, 0, core::ptr::null(), 8) },
         0

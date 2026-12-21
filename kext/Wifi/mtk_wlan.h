@@ -101,7 +101,9 @@ uint8_t mtk_wlan_hop_center(uint8_t, uint8_t, uint8_t);
 bool mtk_wlan_hop_stale(uint64_t, uint64_t);
 bool mtk_wlan_hop_settled(uint64_t, uint64_t);
 bool mtk_wlan_hop_rested(uint64_t, uint64_t);
-bool mtk_wlan_hop_build(uint8_t (*)[76], uint8_t, uint8_t, uint8_t, uint8_t);
+bool mtk_wlan_hop_reason_ok(uint8_t);
+// RA80Q: last argument = firmware switch reason (0 normal, 4 MCC, 9 bypass DPD).
+bool mtk_wlan_hop_build(uint8_t (*)[76], uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 uint8_t mtk_wlan_hop_reply(uint8_t, uint8_t, const uint8_t *, size_t);
 uint8_t mtk_wlan_hop_step(mtk_wlan_hop_clock *, uint64_t, bool, bool, uint8_t, uint8_t);
 

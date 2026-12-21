@@ -18,17 +18,36 @@ pub fn center(home: u8, target: u8, mask: u8) -> u8 {
     }
 }
 
-pub fn request(buf: &mut [u8], primary: u8, width: u8, middle: u8, streams: u8) -> Result<()> {
+/// RA80Q. Firmware switch reasons (byte 5). 0 runs the full RF
+/// calibration (DPD) on every switch: 82-480 ms on MT7922 (RA80P, ch 100).
+/// mt76 uses 9 for off-channel visits; 4 is multi-channel concurrency.
+pub const REASON_NORMAL: u8 = 0;
+pub const REASON_MCC: u8 = 4;
+pub const REASON_BYPASS_DPD: u8 = 9;
+
+pub fn reason_ok(reason: u8) -> bool {
+    matches!(reason, REASON_NORMAL | REASON_MCC | REASON_BYPASS_DPD)
+}
+
+pub fn request(
+    buf: &mut [u8],
+    primary: u8,
+    width: u8,
+    middle: u8,
+    streams: u8,
+    reason: u8,
+) -> Result<()> {
     let delta = primary.abs_diff(middle);
     if !(36..=165).contains(&primary)
         || !(1..=2).contains(&streams)
+        || !reason_ok(reason)
         || !matches!((width, delta), (0, 0) | (1, 2) | (2, 2 | 6))
     {
         return Err(Error::Invalid("5 GHz switch"));
     }
     let mut w = Writer::new(buf);
-    w.put(&[primary, middle, width, streams, streams])?;
-    w.put(&[0; 5])?;
+    w.put(&[primary, middle, width, streams, streams, reason])?;
+    w.put(&[0; 4])?;
     w.u8(1)?;
     w.put(&[0; 6])?;
     w.put(&[width, middle])?;
@@ -281,18 +300,30 @@ mod tests {
     #[test]
     fn wire() {
         let mut b = [0xff; SIZE];
-        request(&mut b, 44, 2, 42, 2).unwrap();
+        request(&mut b, 44, 2, 42, 2, REASON_NORMAL).unwrap();
         assert_eq!(
             &b[..19],
             &[44, 42, 2, 2, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 42]
         );
         assert!(b[19..].iter().all(|v| *v == 0));
-        request(&mut b, 100, 2, 106, 2).unwrap();
+        request(&mut b, 44, 2, 42, 2, REASON_BYPASS_DPD).unwrap();
+        assert_eq!(
+            &b[..19],
+            &[44, 42, 2, 2, 2, 9, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, 42]
+        );
+        request(&mut b, 100, 2, 106, 2, REASON_MCC).unwrap();
+        assert_eq!(b[5], 4);
         for n in 0..SIZE {
-            assert!(request(&mut b[..n], 100, 2, 106, 2).is_err());
+            assert!(request(&mut b[..n], 100, 2, 106, 2, 0).is_err());
         }
-        assert!(request(&mut b, 100, 2, 42, 2).is_err());
-        assert!(request(&mut b, 100, 2, 106, 0).is_err());
+        assert!(request(&mut b, 100, 2, 42, 2, 0).is_err());
+        assert!(request(&mut b, 100, 2, 106, 0, 0).is_err());
+        for r in 0..=255u8 {
+            assert_eq!(
+                request(&mut b, 44, 2, 42, 2, r).is_ok(),
+                matches!(r, 0 | 4 | 9)
+            );
+        }
     }
 
     #[test]
