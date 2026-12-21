@@ -19,6 +19,25 @@
 extern "C" {
 #endif
 
+/* RA80N. The action numbers are shared with awdl/hop.rs. */
+typedef struct {
+    uint64_t since;
+    uint32_t dwell_ms;
+    uint8_t phase;
+} mtk_wlan_hop_clock;
+enum {
+    MTK_HOP_POLL=0, MTK_HOP_OPEN=1, MTK_HOP_CLOSE=2, MTK_HOP_SKIP=3,
+    MTK_HOP_HOME=4, MTK_HOP_UNCERTAIN=5,
+    MTK_HOP_OUT=13, MTK_HOP_BACK=14, MTK_HOP_RETRY=15
+};
+uint8_t mtk_wlan_hop_center(uint8_t, uint8_t, uint8_t);
+bool mtk_wlan_hop_stale(uint64_t, uint64_t);
+bool mtk_wlan_hop_settled(uint64_t, uint64_t);
+bool mtk_wlan_hop_rested(uint64_t, uint64_t);
+bool mtk_wlan_hop_build(uint8_t (*)[76], uint8_t, uint8_t, uint8_t, uint8_t);
+uint8_t mtk_wlan_hop_reply(uint8_t, uint8_t, const uint8_t *, size_t);
+uint8_t mtk_wlan_hop_step(mtk_wlan_hop_clock *, uint64_t, bool, bool, uint8_t, uint8_t);
+
 /* A block to download: image[offset .. offset + len) to addr, with mode.
  * Always inside the image when the call returns 0. */
 typedef struct mtk_wlan_fw_region {

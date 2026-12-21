@@ -812,3 +812,84 @@ mod join_tests {
         );
     }
 }
+
+use mtk_wlan::awdl::hop;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_center(home: u8, target: u8, mask: u8) -> u8 {
+    hop::center(home, target, mask)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_rested(now: u64, returned: u64) -> bool {
+    hop::rested(now, returned)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_stale(now: u64, queued: u64) -> bool {
+    hop::stale(now, queued)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_settled(now: u64, left: u64) -> bool {
+    hop::settled(now, left)
+}
+
+/// # Safety
+/// Caller owns a writable array of exactly 76 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_hop_build(
+    buf: *mut [u8; hop::SIZE],
+    primary: u8,
+    width: u8,
+    center: u8,
+    streams: u8,
+) -> bool {
+    let Some(buf) = (unsafe { buf.as_mut() }) else {
+        return false;
+    };
+    hop::request(buf, primary, width, center, streams).is_ok()
+}
+
+/// # Safety
+/// p points to n readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_hop_reply(eid: u8, ext: u8, p: *const u8, n: usize) -> u8 {
+    if p.is_null() || n < 8 {
+        return 0;
+    }
+    hop::reply(eid, ext, unsafe { image(p, 8) }).unwrap_or(0)
+}
+
+/// # Safety
+/// clock is exclusively owned by the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_hop_step(
+    clock: *mut hop::Clock,
+    now: u64,
+    cancel: bool,
+    empty: bool,
+    pm: u8,
+    response: u8,
+) -> u8 {
+    let Some(c) = (unsafe { clock.as_mut() }) else {
+        return hop::UNCERTAIN;
+    };
+    c.step(now, cancel, empty, pm, response)
+}
+
+#[test]
+fn hop_contract() {
+    assert_eq!(core::mem::size_of::<hop::Clock>(), 16);
+    assert_eq!(core::mem::offset_of!(hop::Clock, phase), 12);
+    let mut b = [0u8; 76];
+    assert!(unsafe { mtk_wlan_hop_build(&mut b, 44, 2, 42, 2) });
+    assert_eq!(
+        unsafe { mtk_wlan_hop_reply(237, 0, core::ptr::null(), 8) },
+        0
+    );
+    assert_eq!(
+        unsafe { mtk_wlan_hop_step(core::ptr::null_mut(), 1, false, false, 1, 1) },
+        5
+    );
+}

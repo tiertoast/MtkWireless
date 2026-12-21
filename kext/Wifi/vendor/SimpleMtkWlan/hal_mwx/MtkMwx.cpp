@@ -334,6 +334,7 @@ struct mwx_txwi {
 	uint64_t			mt_join_attempt;
     // MtkWireless: submitting-object-owned diagnostic identity, not TX policy.
     mtkawdl::HalTxTrace::Token mt_awdl_tx;
+    uint64_t mt_hop_pm; // generation of this PM=1 null, zero for all other frames
     bool mt_awdl_amsdu;   // MtkWireless: AWDL unicast A-MSDU, counted at TX-free
 };
 static_assert(MWX_TXWI_MAX<=mtkawdl::HalTxTrace::tokenCapacity,"AWDL TX trace token bound");
@@ -548,6 +549,21 @@ struct mwx_softc {
     // after a failed reply. Keep ownership until a disconnect is acknowledged.
     bool sc_awdl_station_pending[4];
     mtkawdl::Reservation sc_awdl_roc;
+    // RA80N. Mutable fields protected by sc_awdl_lock. The two requests
+    // are immutable from dispatch to worker retirement.
+    struct task sc_hop_task;
+    struct {
+        bool enabled, calibrated, active, cancel, off, uncertain;
+        uint8_t expected, response, pm, center, txChannel;
+        uint32_t epoch;
+        uint64_t generation, returned, sent, received;
+        uint8_t outbound[76], inbound[76];
+        mtk_wlan_hop_clock clock;
+        struct {
+            uint64_t out, back, failed, backFailed, late, malformed, switchUS, maxUS;
+            uint64_t rx, rx80, drops, skipped, canceled, pmFailed, sample, timeouts;
+        } stats;
+    } sc_hop;
     MtkMwx::AwdlRocTiming sc_awdl_roc_timing;
     uint64_t sc_awdl_roc_pm_blocked;
     uint64_t sc_awdl_roc_events, sc_awdl_roc_grants, sc_awdl_roc_rejected;
@@ -1063,6 +1079,11 @@ pkt_hex_dump(struct mbuf *m)
 
 int	mwx_init(struct ifnet *);
 void	mwx_stop(struct ifnet *);
+static void mwx_hop_worker(void *);
+static uint64_t mwx_awdl_now();
+static bool mwx_awdl_channel_allowed(mwx_softc *,uint8_t);
+static_assert(sizeof(mtk_wlan_hop_clock)==16 && offsetof(mtk_wlan_hop_clock,phase)==12,
+    "hop clock ABI");
 static void mwx_awdl_quiesce(struct mwx_softc *, bool drainCalls=true);
 static int mwx_awdl_abort(struct mwx_softc *);
 static bool mwx_awdl_current(struct mwx_softc *, uint32_t);
@@ -1099,7 +1120,7 @@ void	mwx_delete_key(struct ieee80211com *, struct ieee80211_node *,
 void	mwx_setkey_task(void *);
 
 int	mwx_tx(struct mwx_softc *, struct mbuf *, struct ieee80211_node *,
-    unsigned = MTK_JOIN_TX_NONE);
+    unsigned = MTK_JOIN_TX_NONE, uint64_t = 0);
 int	mwx_tx_full(struct mwx_softc *);
 void	mwx_tx_resume(struct mwx_softc *);
 void	mwx_rx(struct mwx_softc *, struct mbuf *, struct mbuf_list *);
@@ -1117,7 +1138,7 @@ void	mwx_power_task(void *);
 void	mwx_syspm_task(void *);
 int	mwx_txwi_alloc(struct mwx_softc *, int);
 void	mwx_txwi_free(struct mwx_softc *);
-struct mwx_txwi	*mwx_txwi_get(struct mwx_softc *);
+struct mwx_txwi	*mwx_txwi_get(struct mwx_softc *, struct ieee80211_node *);
 void	mwx_txwi_put(struct mwx_softc *, struct mwx_txwi *);
 int	mwx_txwi_enqueue(struct mwx_softc *, struct mwx_txwi *, struct mbuf *);
 int	mwx_queue_alloc(struct mwx_softc *, struct mwx_queue *, int, uint32_t);
@@ -1143,7 +1164,7 @@ void	mwx_dma_rx_done(struct mwx_softc *, struct mwx_queue *);
 
 struct mbuf	*mwx_mcu_alloc_msg(size_t);
 void	mwx_mcu_set_len(struct mbuf *, void *);
-int	mwx_mcu_send_mbuf(struct mwx_softc *, uint32_t, struct mbuf *, int *);
+int	mwx_mcu_send_mbuf(struct mwx_softc *, uint32_t, struct mbuf *, int *, uint8_t = 0);
 int	mwx_mcu_send_msg(struct mwx_softc *, uint32_t, void *, size_t, int *);
 int	mwx_mcu_send_wait(struct mwx_softc *, uint32_t, void *, size_t);
 static int mwx_send_assoc_status(struct mwx_softc *, uint32_t, void *, size_t);
@@ -2478,7 +2499,7 @@ mwx_eapol_keyinfo(struct mbuf *m, uint16_t *keyinfo)
 
 int
 mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
-    unsigned join_kind)
+    unsigned join_kind, uint64_t pmGeneration)
 {
 	struct mwx_node *mn = (struct mwx_node *)ni;
 	struct mwx_txwi *mt;
@@ -2492,11 +2513,12 @@ mwx_tx(struct mwx_softc *sc, struct mbuf *m, struct ieee80211_node *ni,
 			m = n;
 	}
 
-	if ((mt = mwx_txwi_get(sc)) == NULL) {
+	if ((mt = mwx_txwi_get(sc, ni)) == NULL) {
 		sc->sc_tx_nobufs++;
 		m_freem(m);
 		return ENOBUFS;
 	}
+    mt->mt_hop_pm=pmGeneration;
 	/* MtkWireless: QoS data with the A-MSDU-present bit to an AWDL peer. */
 	mt->mt_awdl_amsdu = (ni == &sc->sc_awdl_peers[0].ni || ni == &sc->sc_awdl_peers[1].ni ||
 	    ni == &sc->sc_awdl_peers[2].ni) && mbuf_len(m) >= 26 &&
@@ -2627,6 +2649,15 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
             ((rate>>24)&0xf)==MT_PHY_TYPE_VHT && ((rate>>12)&0x7)==CMD_CBW_80MHZ)
             ++sc->sc_awdl_rx_vht80;
         if ((mtod(m,uint8_t *)[0]&IEEE80211_FC0_TYPE_MASK)==IEEE80211_FC0_TYPE_DATA && rate) {
+            if(sc->sc_hop.enabled) {
+                IOLockLock(sc->sc_awdl_lock);
+                auto &h=sc->sc_hop;
+                if(h.active && h.txChannel && h.txChannel==rxi.rxi_chan) {
+                    ++h.stats.rx;
+                    if(((rate>>12)&7)==CMD_CBW_80MHZ) ++h.stats.rx80;
+                }
+                IOLockUnlock(sc->sc_awdl_lock);
+            }
             /* MtkWireless (diagnostics): iPhone->Mac PHY per AWDL data frame. */
             const unsigned mode=(rate>>24)&0xf, bw=(rate>>12)&0x7, nss=(rate>>7)&0x7;
             ++sc->sc_awdl_rx_phy[mode==MT_PHY_TYPE_CCK ? 0 : mode==MT_PHY_TYPE_OFDM ? 1 :
@@ -2638,14 +2669,17 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
             if (mode==MT_PHY_TYPE_HE_SU || mode==MT_PHY_TYPE_HE_EXT_SU)
                 mwx_awdl_note_peer_he_rx(sc, mtod(m, const uint8_t *)+10);
         }
-        if (rxi.rxi_chan > 14 && sc->sc_awdl_roc.granted &&
+        // The worker can revoke its reservation concurrently with RX.
+        IOLockLock(sc->sc_awdl_lock);
+        if (!sc->sc_hop.active && rxi.rxi_chan > 14 && sc->sc_awdl_roc.granted &&
             rxi.rxi_chan == sc->sc_awdl_roc.channel) {
             if (sc->sc_awdl_roc_center80) ++sc->sc_awdl_rx_wide;
             else ++sc->sc_awdl_rx_narrow5;
-        } else if (sc->sc_awdl_scc_since && rxi.rxi_chan == sc->sc_awdl_scc_channel) {
+        } else if (!sc->sc_hop.active && sc->sc_awdl_scc_since && rxi.rxi_chan == sc->sc_awdl_scc_channel) {
             // MtkWireless (SCC): AWDL frame heard on the BSS channel, no ROC.
             ++sc->sc_awdl_scc_rx;
         }
+        IOLockUnlock(sc->sc_awdl_lock);
         sc->sc_awdl_receive(sc->sc_awdl_context, mtod(m, const uint8_t *),
             mbuf_len(m), rxi.rxi_chan, rxi.rxi_rssi);
         m_freem(m);
@@ -3032,6 +3066,9 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 		sc->sc_hwtype = MWX_HW_MT7922;
 	else
 		sc->sc_hwtype = MWX_HW_MT7921;
+    int direct=1;
+    if(!PE_parse_boot_argn("amtk_awdl_hop",&direct,sizeof(direct))) direct=1;
+    sc->sc_hop.enabled=direct==1 && sc->sc_hwtype==MWX_HW_MT7922;
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
 
@@ -3222,6 +3259,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
 		goto fail;
 	}
 
+    task_set(&sc->sc_hop_task,mwx_hop_worker,sc,"awdl-radio");
 	task_set(&sc->sc_newstate_task, mwx_newstate_task, sc, "mwx_newstate");
 	task_set(&sc->sc_bgscan_done_task, mwx_bgscan_done_task, sc, "mwx_bgscan");
 	task_set(&sc->sc_setkey_task, mwx_setkey_task, sc, "mwx_setkey");
@@ -3758,11 +3796,25 @@ mwx_txwi_free(struct mwx_softc *sc)
 static void mwx_txwi_put_locked(struct mwx_softc *, struct mwx_txwi *);
 
 struct mwx_txwi *
-mwx_txwi_get(struct mwx_softc *sc)
+mwx_txwi_get(struct mwx_softc *sc, struct ieee80211_node *ni)
 {
 	struct mwx_txwi *mt;
 
 	IOLockLock(mwx_txq_lock);
+    // Same order as the TX trace hooks (TX -> AWDL). Taking a TXWI
+    // and counting it in mt_inuse are indivisible to the drain observer.
+    if(sc->sc_hop.enabled) {
+        IOLockLock(sc->sc_awdl_lock);
+        auto &h=sc->sc_hop;
+        bool awdl=ni==&sc->sc_awdl_vif.vif_mn.ni || ni==&sc->sc_awdl_peers[0].ni ||
+            ni==&sc->sc_awdl_peers[1].ni || ni==&sc->sc_awdl_peers[2].ni;
+        bool drop=h.uncertain || (h.active && (!awdl || !h.txChannel ||
+            ni->ni_chan!=&sc->sc_ic.ic_channels[h.txChannel] || h.cancel ||
+            !sc->sc_awdl_roc.canTransmit(h.txChannel,mwx_awdl_now())));
+        if(drop) ++h.stats.drops;
+        IOLockUnlock(sc->sc_awdl_lock);
+        if(drop) { IOLockUnlock(mwx_txq_lock); return NULL; }
+    }
 	mt = LIST_FIRST(&sc->sc_txwi.mt_freelist);
 	if (mt == NULL) {
 		IOLockUnlock(mwx_txq_lock);
@@ -4821,6 +4873,7 @@ mwx_mcu_claim_seq(struct mwx_softc *sc, uint32_t cmd, bool waiting)
 	if (sc->sc_mcu_cookie != UINT64_MAX) {
 		for (unsigned i = 1; i < nitems(sc->sc_mcu_wait); i++) {
 			sc->sc_mcu_seq = sc->sc_mcu_seq % 15 + 1;
+            if(sc->sc_hop.enabled && sc->sc_mcu_seq>=MTK_HOP_OUT) continue;
 			auto *w = &sc->sc_mcu_wait[sc->sc_mcu_seq];
 			if (w->mcu_busy)
 				continue;
@@ -4898,7 +4951,7 @@ mwx_mcu_pop_seq(struct mwx_softc *sc, uint32_t cmd, int seq,
 }
 
 int
-mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
+mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp, uint8_t directSeq)
 {
 	struct mwx_uni_txd *uni_txd;
 	struct mwx_mcu_txd *mcu_txd;
@@ -4949,7 +5002,7 @@ mwx_mcu_send_mbuf(struct mwx_softc *sc, uint32_t cmd, struct mbuf *m, int *seqp)
 	}
 	txd = mtod(m, uint32_t *);
 	memset(txd, 0, txd_len);
-	seq = mwx_mcu_claim_seq(sc, cmd, seqp != NULL);
+	seq = directSeq ? directSeq : mwx_mcu_claim_seq(sc, cmd, seqp != NULL);
 	if (!seq) {
 		m_freem(m);
 		return EBUSY;
@@ -5015,6 +5068,12 @@ enqueue:
 #endif
 	}
 
+    // A hop never sleeps for ring space or enters the ordinary waiter table.
+    if(directSeq) {
+        rv=mwx_dma_tx_enqueue(sc,q,m);
+        if(rv) m_freem(m);
+        return rv;
+    }
 	s = splnet();
 	unsigned ringWaits=0;
 	while (1) {
@@ -5080,6 +5139,11 @@ static void mwx_awdl_roc_event(mwx_softc *sc,const uint8_t *p,size_t n,uint64_t 
 {
     if(!sc->sc_awdl_lock) return;
     IOLockLock(sc->sc_awdl_lock);
+    if(sc->sc_hop.active) {
+        // An unsolicited ROC event cannot complete a direct reservation.
+        IOLockUnlock(sc->sc_awdl_lock);
+        return;
+    }
     ++sc->sc_awdl_roc_events;
     sc->sc_awdl_roc_last_event_us=now;
     sc->sc_awdl_roc_last_response_us=sc->sc_awdl_roc.pending && now>=sc->sc_awdl_roc.requestedAt ?
@@ -5259,6 +5323,23 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 			break;
 		}
 
+        if(sc->sc_hop.enabled && rxd_seq>=MTK_HOP_OUT) {
+            const uint8_t result=(len<int(sizeof(*rxd)+8) ||
+                (rxd_option & MCU_UNI_CMD_UNSOLICITED_EVENT)) ? 0 :
+                mtk_wlan_hop_reply(rxd_eid,rxd_ext_eid,mtod(m,const uint8_t *),mbuf_len(m));
+            IOLockLock(sc->sc_awdl_lock);
+            auto &h=sc->sc_hop;
+            if(!h.active || h.expected!=rxd_seq || h.response) ++h.stats.late;
+            else if(!result) ++h.stats.malformed;
+            else {
+                uint64_t ns;
+                absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+                h.received=ns/1000;
+                h.response=result;
+            }
+            IOLockUnlock(sc->sc_awdl_lock);
+            break;
+        }
 		uint64_t cookie;
 		IOLockLock(mwx_txq_lock);
 		if (!sc->sc_mcu_wait[rxd_seq].mcu_busy ||
@@ -5271,6 +5352,13 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 		cookie = sc->sc_mcu_wait[rxd_seq].mcu_cookie;
 		IOLockUnlock(mwx_txq_lock);
 
+        // Save the scalar sample before handing the mbuf to a waiter.
+        const bool sample=sc->sc_hop.enabled && cmd==MCU_EXT_CMD_CHANNEL_SWITCH;
+        const uint8_t observed=sample && len>=int(sizeof(*rxd)+8) &&
+            !(rxd_option & MCU_UNI_CMD_UNSOLICITED_EVENT) ?
+            mtk_wlan_hop_reply(rxd_eid,rxd_ext_eid,mtod(m,const uint8_t *),mbuf_len(m)) : 0;
+        const uint64_t format=(uint64_t(rxd_eid)<<24)|(uint64_t(rxd_ext_eid)<<16)|
+            (uint64_t(observed)<<8)|MIN(mbuf_len(m),255);
 		if (cmd == MCU_CMD_PATCH_SEM_CONTROL ||
 		    cmd == MCU_CMD_PATCH_FINISH_REQ) {
 			mcu_int = rxd_ext_eid;
@@ -5306,6 +5394,14 @@ mwx_mcu_rx_event(struct mwx_softc *sc, struct mbuf *m)
 
 		if (!mwx_mcu_complete_seq(sc, rxd_seq, cmd, cookie, m, mcu_int))
 			break;
+        if(sample) {
+            IOLockLock(sc->sc_awdl_lock);
+            auto &h=sc->sc_hop;
+            h.stats.sample=format;
+            h.calibrated=observed==1;
+            if(h.calibrated && !h.active) h.uncertain=false;
+            IOLockUnlock(sc->sc_awdl_lock);
+        }
         if(gMwxHal) gMwxHal->mwxWakeup(&sc->sc_mcu_wait[rxd_seq]);
         else wakeup(&sc->sc_mcu_wait[rxd_seq]);
 		return;
@@ -6595,6 +6691,20 @@ mt7921_mcu_hw_scan(struct mwx_softc *sc, int bgscan)
         return 0;
     }
     sc->sc_awdl_scan_suspended=false;
+    if(sc->sc_hop.enabled) {
+        IOLockLock(sc->sc_awdl_lock);
+        // After a full link stop allow scanning for a fresh AUTH. TX
+        // stays closed until an ordinary BSS switch is confirmed.
+        const bool busy=sc->sc_hop.active ||
+            (sc->sc_hop.uncertain && ic->ic_state==IEEE80211_S_RUN);
+        if(sc->sc_hop.active) {
+            sc->sc_hop.cancel=true;
+            sc->sc_hop.txChannel=0;
+            sc->sc_awdl_roc.cancel();
+        }
+        IOLockUnlock(sc->sc_awdl_lock);
+        if(busy) return EBUSY;
+    }
     if(sc->sc_awdl_enabled) {
         mwx_awdl_abort(sc);
         ++sc->sc_awdl_scan_preempted;
@@ -8806,6 +8916,12 @@ mwx_mac_tx_free(struct mwx_softc *sc, struct mbuf *m)
 		if (mt->mt_busy == 0) {
             mwx_awdl_tx_trace_orphan(sc,freed);
 			continue;
+        }
+        if(mt->mt_hop_pm) {
+            IOLockLock(sc->sc_awdl_lock);
+            if(mt->mt_hop_pm==sc->sc_hop.generation)
+                sc->sc_hop.pm=freed.status ? 2 : 1;
+            IOLockUnlock(sc->sc_awdl_lock);
         }
         mwx_awdl_tx_trace_complete(sc,mt,freed);
         if (mt->mt_awdl_amsdu) {
@@ -11029,21 +11145,31 @@ static void mwx_awdl_quiesce(mwx_softc *sc,bool drainCalls)
     sc->sc_awdl_stopping=true;
     sc->sc_awdl_enabled=false;
     sc->sc_awdl_native_session=0;
-    bool reserved=sc->sc_awdl_roc.pending || sc->sc_awdl_roc.granted;
+    auto &h=sc->sc_hop;
+    bool reserved=!h.active && (sc->sc_awdl_roc.pending || sc->sc_awdl_roc.granted);
+    if(h.active) {
+        h.cancel=true;
+        h.txChannel=0;
+        // A stop on sc_nswq must never wait for work queued behind itself.
+        if(task_del(sc->sc_nswq,&sc->sc_hop_task)) {
+            ++h.stats.canceled;
+            h.active=false;
+        }
+    }
     if(reserved) {
         sc->sc_awdl_roc_abort_pending=true;
         sc->sc_awdl_roc_abort_token=sc->sc_awdl_roc.token;
         sc->sc_awdl_token_used[sc->sc_awdl_roc.token]=mwx_awdl_now();
     }
     sc->sc_awdl_roc.cancel();
-    bool busy=sc->sc_awdl_busy || (drainCalls && sc->sc_awdl_calls);
+    bool busy=sc->sc_awdl_busy || sc->sc_hop.active || (drainCalls && sc->sc_awdl_calls);
     IOLockUnlock(sc->sc_awdl_lock);
     // Timed sleeps also handle completion before the wait was registered.
     // The controller releases its gate here if teardown holds it.
     while (busy) {
         tsleep_nsec(&sc->sc_awdl_busy,0,"awdl-drain",MSEC_TO_NSEC(10));
         IOLockLock(sc->sc_awdl_lock);
-        busy=sc->sc_awdl_busy || (drainCalls && sc->sc_awdl_calls);
+        busy=sc->sc_awdl_busy || sc->sc_hop.active || (drainCalls && sc->sc_awdl_calls);
         IOLockUnlock(sc->sc_awdl_lock);
     }
     IOLockLock(sc->sc_awdl_lock);
@@ -11310,6 +11436,191 @@ static uint8_t mwx_awdl_vht80_bit(uint8_t channel)
     return 0;
 }
 
+// RA80N. The service publishes one intent. Only the serial state queue
+// changes tuning. No entry to the workloop or synchronous MCU waiter.
+static uint8_t mwx_hop_center(mwx_softc *sc,uint8_t infra,uint8_t channel)
+{
+    if(!sc->sc_hop.enabled || !mwx_awdl_offchan_enabled()) return 0;
+    IOLockLock(sc->sc_awdl_lock);
+    const bool ready=sc->sc_hop.calibrated && !sc->sc_hop.off &&
+        !sc->sc_hop.uncertain && sc->sc_bss_bw<=CMD_CBW_80MHZ;
+    IOLockUnlock(sc->sc_awdl_lock);
+    if(!ready) return 0;
+    uint8_t mask=0;
+    constexpr uint8_t channels[]={36,40,44,48,149,153,157,161};
+    for(uint8_t c : channels)
+        if(mwx_awdl_channel_allowed(sc,c)) mask|=mwx_awdl_vht80_bit(c);
+    return mtk_wlan_hop_center(infra,channel,mask);
+}
+
+// Requires sc_awdl_lock. In particular do not call MwxAwdlOperation::valid().
+static bool mwx_hop_ready_locked(mwx_softc *sc,uint32_t epoch)
+{
+    return sc->sc_awdl_epoch==epoch && sc->sc_awdl_enabled && !sc->sc_awdl_stopping &&
+        !sc->sc_detaching && !sc->sc_resetting && !sc->sc_sys_suspended &&
+        !sc->sc_awdl_ns_pending && !sc->sc_awdl_infra_busy &&
+        sc->sc_power_req==sc->sc_power_done && sc->sc_syspm_req==sc->sc_syspm_done &&
+        (sc->sc_ic.ic_if.if_flags & (IFF_RUNNING|IFF_UP))==(IFF_RUNNING|IFF_UP) &&
+        !(sc->sc_flags & (MWX_FLAG_SCANNING|MWX_FLAG_BGSCAN)) &&
+        !sc->sc_ic.ic_wcl_scan_requested && !sc->sc_ic.ic_wcl_join_requested &&
+        sc->sc_ns_state==IEEE80211_S_RUN && sc->sc_ic.ic_state==IEEE80211_S_RUN &&
+        mwx_infra_ps(sc);
+}
+
+static IOReturn mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
+    uint8_t infra,uint8_t channel,uint8_t center,uint32_t ms,MtkMwx::AwdlRocTiming *timing)
+{
+    auto &h=sc->sc_hop;
+    IOLockLock(sc->sc_awdl_lock);
+    const uint64_t now=mwx_awdl_now();
+    const uint8_t streams=sc->sc_capa.num_streams;
+    const uint8_t width=sc->sc_bss_bw;
+    if(h.active || h.off || h.uncertain || !h.calibrated || !mwx_hop_ready_locked(sc,epoch) ||
+       mwx_awdl_infra_channel(sc)!=infra || mwx_awdl_infra_joining(sc) ||
+       sc->sc_awdl_roc_abort_pending || sc->sc_awdl_roc_draining ||
+       !mtk_wlan_hop_rested(now,h.returned) ||
+       !mtk_wlan_hop_settled(now,sc->sc_awdl_scc_roc_left_at) ||
+       !mtk_wlan_hop_build(&h.outbound,channel,CMD_CBW_80MHZ,center,streams) ||
+       !mtk_wlan_hop_build(&h.inbound,infra,width,width ? sc->sc_bss_center : infra,streams)) {
+        IOLockUnlock(sc->sc_awdl_lock);
+        return kIOReturnNotReady;
+    }
+    // Change the shared TX context on the service gate, never from the
+    // worker. The reservation is pending, so these fields cannot permit TX.
+    sc->sc_awdl_tx_status.band2g=false;
+    sc->sc_awdl_tx_status.wide=false;
+    sc->sc_awdl_vif.vif_mn.ni.ni_chan=&sc->sc_ic.ic_channels[channel];
+    h.active=true;
+    h.cancel=false;
+    h.epoch=epoch;
+    h.center=center;
+    h.clock={now,ms,0};
+    h.response=h.expected=h.txChannel=0;
+    sc->sc_awdl_token_used[token]=now ? now : 1;
+    sc->sc_awdl_roc.request(token,channel,now);
+    sc->sc_awdl_roc_center80=0;
+    sc->sc_awdl_roc_infra_wide=false;
+    auto &t=sc->sc_awdl_roc_timing;
+    t={};
+    t.epoch=epoch;
+    t.session=sc->sc_awdl_native_session;
+    t.issuedAtUS=now;
+    t.pmAtUS=sc->sc_awdl_infra_ps_at;
+    t.channel=channel;
+    t.infraChannel=infra;
+    t.token=token;
+    // taskq_run drops its queue lock before calling us. Serialize enqueue
+    // with quiesce so a queued owner can always be removed by task_del.
+    const bool queued=task_add(sc->sc_nswq,&sc->sc_hop_task)!=0;
+    if(!queued) {
+        sc->sc_awdl_roc.cancel();
+        h.active=false;
+        ++h.stats.skipped;
+    }
+    t.queueReturnedAtUS=mwx_awdl_now();
+    t.queueStatus=queued ? 0 : EBUSY;
+    if(timing) *timing=t;
+    IOLockUnlock(sc->sc_awdl_lock);
+    return queued ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+static int mwx_hop_send(mwx_softc *sc,uint8_t seq)
+{
+    if(sc->sc_resetting || sc->sc_detaching || sc->sc_sys_suspended) return ENXIO;
+    auto &h=sc->sc_hop;
+    if(seq==MTK_HOP_OUT) {
+        IOLockLock(sc->sc_awdl_lock);
+        const bool current=!h.cancel && mwx_hop_ready_locked(sc,h.epoch);
+        IOLockUnlock(sc->sc_awdl_lock);
+        if(!current) return ECANCELED;
+    }
+    struct mbuf *m=mwx_mcu_alloc_msg(sizeof(h.outbound));
+    if(!m) return ENOMEM;
+    memcpy(mtod(m,void *),seq==MTK_HOP_OUT ? h.outbound : h.inbound,sizeof(h.outbound));
+    return mwx_mcu_send_mbuf(sc,MCU_EXT_CMD_CHANNEL_SWITCH,m,NULL,seq);
+}
+
+static void mwx_hop_worker(void *arg)
+{
+    auto *sc=static_cast<mwx_softc *>(arg);
+    auto &h=sc->sc_hop;
+    for(;;) {
+        IOLockLock(mwx_txq_lock);
+        const bool empty=sc->sc_txwi.mt_inuse==0;
+        IOLockUnlock(mwx_txq_lock);
+        IOLockLock(sc->sc_awdl_lock);
+        const uint64_t now=mwx_awdl_now();
+        auto &r=sc->sc_awdl_roc;
+        auto &t=sc->sc_awdl_roc_timing;
+        const bool lost=sc->sc_resetting || sc->sc_detaching || sc->sc_sys_suspended;
+        const bool cancel=h.cancel || !mwx_hop_ready_locked(sc,h.epoch) ||
+            sc->sc_awdl_native_session!=t.session || t.token!=r.token;
+        const uint8_t prev=h.expected;
+        const uint8_t action=lost ? (h.clock.phase ? MTK_HOP_UNCERTAIN : MTK_HOP_SKIP) :
+            mtk_wlan_hop_step(&h.clock,now,cancel,empty,h.pm,h.response);
+        if(action==MTK_HOP_POLL) {
+            IOLockUnlock(sc->sc_awdl_lock);
+            IOSleep(1);
+            continue;
+        }
+        if(prev) {
+            if(h.received>=h.sent && h.received) {
+                h.stats.switchUS=h.received-h.sent;
+                if(h.stats.switchUS>h.stats.maxUS) h.stats.maxUS=h.stats.switchUS;
+            }
+            if(!lost && (h.response!=1 ||
+                (prev==MTK_HOP_OUT ? (action!=MTK_HOP_OPEN && !cancel) : action!=MTK_HOP_HOME))) {
+                if(!h.response) ++h.stats.timeouts;
+                else if(h.response==1) ++h.stats.late;
+                if(prev==MTK_HOP_OUT) ++h.stats.failed;
+                else ++h.stats.backFailed;
+                // No reuse after a lost response, even across AWDL sessions.
+                h.off=true;
+            }
+            h.expected=h.response=0;
+        }
+        if(action==MTK_HOP_OPEN) {
+            if(r.grant(t.token,t.channel,h.clock.dwell_ms,now)) {
+                t.grantAtUS=now;
+                h.txChannel=t.channel;
+                ++h.stats.out;
+            } else h.cancel=true;
+        } else if(action!=MTK_HOP_OUT) {
+            h.txChannel=0;
+            r.cancel();
+        }
+        if(action==MTK_HOP_SKIP || action==MTK_HOP_HOME || action==MTK_HOP_UNCERTAIN) {
+            if(action==MTK_HOP_HOME) {
+                ++h.stats.back;
+                sc->sc_awdl_scc_roc_left_at=now;
+            } else if(action==MTK_HOP_SKIP) {
+                ++h.stats.skipped;
+                if(h.pm!=1) ++h.stats.pmFailed;
+            } else {
+                h.uncertain=true;
+                h.off=true;
+            }
+            if(cancel) ++h.stats.canceled;
+            h.returned=now;
+            h.active=false;
+            IOLockUnlock(sc->sc_awdl_lock);
+            return;
+        }
+        const bool send=action==MTK_HOP_OUT || action==MTK_HOP_BACK || action==MTK_HOP_RETRY;
+        if(send) {
+            h.expected=action;
+            h.sent=now;
+            h.received=0;
+        }
+        IOLockUnlock(sc->sc_awdl_lock);
+        if(send && mwx_hop_send(sc,action)) {
+            IOLockLock(sc->sc_awdl_lock);
+            h.response=2;
+            IOLockUnlock(sc->sc_awdl_lock);
+        }
+    }
+}
+
 uint8_t MtkMwx::awdlVht80Channels(const uint8_t *peer,uint8_t peerChannels)
 {
     if(!com) return 0;
@@ -11337,7 +11648,16 @@ uint8_t MtkMwx::awdlVht80Channels(const uint8_t *peer,uint8_t peerChannels)
     if(channels) memcpy(com->sc_awdl_wide_peer,peer,6);
     // TX gating uses every bit; the advertised schedule (our RX width) only
     // includes SCC-only bits when amtk_awdl_scc_wide_rx=1.
-    return mwx_awdl_scc_wide_rx_enabled() ? channels : uint8_t(channels&~sccOnly);
+    // RX permission never widens the TX rate mask.
+    uint8_t advertised=mwx_awdl_scc_wide_rx_enabled() ? channels : uint8_t(channels&~sccOnly);
+    if(com->sc_hop.enabled && (ic.ic_vht_rx_mcs_map&0xf)==0xa) {
+        constexpr uint8_t list[]={36,40,44,48,149,153,157,161};
+        for(uint8_t c : list) {
+            if((peerChannels&mwx_awdl_vht80_bit(c)) && mwx_hop_center(com,awdlInfraChannel(),c))
+                advertised|=mwx_awdl_vht80_bit(c);
+        }
+    }
+    return advertised;
 }
 
 // MtkWireless (issue #11): boot-arg amtk_awdl_infra_bw=1 requests AP-channel
@@ -11434,7 +11754,14 @@ static int mwx_awdl_infra_pm(mwx_softc *sc, bool sleep)
     IEEE80211_ADDR_COPY(wh->i_addr3, ni->ni_bssid);
     mbuf_setlen(m, sizeof(*wh));
     mbuf_pkthdr_setlen(m, sizeof(*wh));
-    return mwx_tx(sc, m, ni);
+    uint64_t tag=0;
+    if(sleep && sc->sc_hop.enabled) {
+        IOLockLock(sc->sc_awdl_lock);
+        tag=++sc->sc_hop.generation;
+        sc->sc_hop.pm=0;
+        IOLockUnlock(sc->sc_awdl_lock);
+    }
+    return mwx_tx(sc, m, ni, MTK_JOIN_TX_NONE, tag);
 }
 
 void MtkMwx::awdlInfraSleep(uint8_t channel)
@@ -11456,6 +11783,13 @@ void MtkMwx::awdlInfraSleep(uint8_t channel)
         if (com->sc_ic.ic_join_diag.Active) ++com->sc_ic.ic_join_diag.InfraPSRefused;
         return;
     }
+    if(com->sc_hop.enabled) {
+        IOLockLock(com->sc_awdl_lock);
+        const bool hold=com->sc_hop.active || com->sc_hop.uncertain ||
+            !mtk_wlan_hop_rested(mwx_awdl_now(),com->sc_hop.returned);
+        IOLockUnlock(com->sc_awdl_lock);
+        if(hold) return;
+    }
     if (mwx_awdl_infra_pm(com, true)) { ++com->sc_awdl_infra_ps_failed; return; }
     mwx_set_infra_ps(com, true);
     com->sc_awdl_infra_ps_at = mwx_awdl_now();
@@ -11475,6 +11809,20 @@ void MtkMwx::awdlInfraWakeIfIdle()
     if (!infra) { mwx_set_infra_ps(com, false); return; }
     uint64_t now = mwx_awdl_now();
     IOLockLock(com->sc_awdl_lock);
+    // A long-running state task must not strand PM=1 or the infra TX
+    // fence. Only retire an unstarted task. A running owner drains itself.
+    auto &h=com->sc_hop;
+    if(h.active && !h.clock.phase && (h.cancel || mtk_wlan_hop_stale(now,h.clock.since)) &&
+       task_del(com->sc_nswq,&com->sc_hop_task)) {
+        com->sc_awdl_roc.cancel();
+        h.active=false;
+        h.returned=now;
+        ++h.stats.skipped;
+    }
+    if(h.active || h.uncertain) {
+        IOLockUnlock(com->sc_awdl_lock);
+        return;
+    }
     const mtkawdl::Reservation &roc = com->sc_awdl_roc;
     // Firmware returns to the BSS channel when the grant ends; give it 1ms.
     // awdlReserve submits the ROC only 2ms after PM=1: do not wake before.
@@ -11776,7 +12124,8 @@ static uint8_t mwx_awdl_scc_locked(mwx_softc *sc, uint64_t now)
 static bool mwx_awdl_roc_idle_locked(mwx_softc *sc, uint64_t now)
 {
     const mtkawdl::Reservation &roc=sc->sc_awdl_roc;
-    return !roc.pending && !(roc.granted && now<roc.deadline);
+    return !sc->sc_hop.active && !sc->sc_hop.uncertain &&
+        !roc.pending && !(roc.granted && now<roc.deadline);
 }
 
 static void mwx_awdl_scc_grant(mwx_softc *sc, uint8_t channel, uint64_t now,
@@ -12093,6 +12442,13 @@ uint8_t MtkMwx::awdlSccHomeChannel()
 static int mwx_awdl_abort(mwx_softc *sc)
 {
     IOLockLock(sc->sc_awdl_lock);
+    if(sc->sc_hop.active) {
+        sc->sc_hop.cancel=true;
+        sc->sc_hop.txChannel=0;
+        sc->sc_awdl_roc.cancel();
+        IOLockUnlock(sc->sc_awdl_lock);
+        return EBUSY;
+    }
     while(sc->sc_awdl_roc_draining && !sc->sc_detaching && !sc->sc_resetting) {
         IOLockUnlock(sc->sc_awdl_lock);
         tsleep_nsec(&sc->sc_awdl_roc_draining, 0, "awdl-abtwait", MSEC_TO_NSEC(1));
@@ -12268,7 +12624,12 @@ IOReturn MtkMwx::awdlEnable(const uint8_t *address, bool enable, const AwdlSyncG
             IOLockUnlock(sc->sc_awdl_lock); return kIOReturnAborted;
         }
         if(running && !sc->sc_detaching && !sc->sc_resetting) sc->sc_awdl_stopping=false;
+        // shutdownInGate cancels its timer and, unlike sync-off, does
+        // not issue another wake. The worker has retired before this point.
+        const bool wakeHop=running && sc->sc_hop.enabled && sc->sc_hop.returned &&
+            !sc->sc_hop.uncertain && mwx_infra_ps(sc);
         IOLockUnlock(sc->sc_awdl_lock);
+        if(wakeHop) awdlInfraWakeIfIdle();
         if(sc->sc_awdl_scan_suspended) {
             sc->sc_awdl_scan_suspended=false;
             if(running && !sc->sc_detaching && !sc->sc_resetting &&
@@ -12452,7 +12813,8 @@ IOReturn MtkMwx::awdlPrepareChannel(uint8_t channel)
     if(!operation.valid()) return kIOReturnNotReady;
     if(com->sc_awdl_channel==channel) return kIOReturnSuccess;
     IOLockLock(com->sc_awdl_lock);
-    bool inUse=com->sc_awdl_roc_abort_pending || com->sc_awdl_roc.pending ||
+    bool inUse=com->sc_hop.active || com->sc_hop.uncertain ||
+        com->sc_awdl_roc_abort_pending || com->sc_awdl_roc.pending ||
         (com->sc_awdl_roc.granted && mwx_awdl_now()<com->sc_awdl_roc.deadline);
     IOLockUnlock(com->sc_awdl_lock);
     if(inUse) return kIOReturnBusy;
@@ -12485,6 +12847,11 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
         ++com->sc_awdl_roc_scan_blocked; return kIOReturnNotReady;
     }
     IOLockLock(com->sc_awdl_lock);
+    if(com->sc_hop.active || com->sc_hop.uncertain ||
+       (com->sc_hop.enabled && !mtk_wlan_hop_rested(mwx_awdl_now(),com->sc_hop.returned))) {
+        IOLockUnlock(com->sc_awdl_lock);
+        return kIOReturnNotReady;
+    }
     bool retryLater=com->sc_awdl_roc_abort_pending && mwx_awdl_now()<com->sc_awdl_roc_abort_retry_at;
     IOLockUnlock(com->sc_awdl_lock);
     if(retryLater) return kIOReturnNotReady;
@@ -12524,7 +12891,8 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     // mt7921_mcu_set_roc: acquire carries all channel/band/width fields.
     // Programming RLM here couples discovery to an active BSS and blocks
     // the initial AW timer on a synchronous firmware wait. Only the matched
-    // unsolicited grant below establishes the temporary radio context.
+    // unsolicited grant establishes a ROC. Direct visits below instead
+    // require the matched switch response before publishing their window.
     uint8_t token=com->sc_awdl_roc.token+1;
     if(!token) token=1;
     // Firmware returns only an 8-bit token. Do not reuse one inside the
@@ -12536,6 +12904,9 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     }
     if(com->sc_awdl_token_used[token] && now-com->sc_awdl_token_used[token]<mtkawdl::rocTokenQuarantineUs)
         return kIOReturnBusy;
+    const uint8_t direct=mwx_hop_center(com,infra,channel);
+    if(direct)
+        return mwx_hop_dispatch(com,operation.epoch,token,infra,channel,direct,durationMs,timing);
     uint8_t request[28]={};
     mtkawdl::put16(request+6,24);
     request[8]=com->sc_awdl_vif.idx; request[9]=token;
@@ -12684,6 +13055,11 @@ void MtkMwx::awdlPublishDiagnostics()
     if(!com || !com->sc_awdl_lock) return;
     mwx_awdl_tx_trace_publish(com,mwxController());
     IOLockLock(com->sc_awdl_lock);
+    const auto hs=com->sc_hop.stats;
+    const bool hopEnabled=com->sc_hop.enabled, hopActive=com->sc_hop.active;
+    const bool hopOff=com->sc_hop.off, hopUnknown=com->sc_hop.uncertain;
+    const bool hopReady=com->sc_hop.calibrated;
+    const uint64_t hopChannel=com->sc_hop.txChannel, hopCenter=com->sc_hop.center;
     uint64_t events=com->sc_awdl_roc_events, grants=com->sc_awdl_roc_grants,
              rejected=com->sc_awdl_roc_rejected;
     bool pending=com->sc_awdl_roc.pending;
@@ -12758,6 +13134,29 @@ void MtkMwx::awdlPublishDiagnostics()
         radio.pending ? (observed<radio.deadline ? "waiting-grant" : "response-expired") :
         radio.granted ? (observed<radio.deadline ? "granted" : "grant-expired") : "idle";
     mwxController()->setProperty("MTKAWDLROCState",state);
+    mwxController()->setProperty("MTKAWDLHopEnabled",hopEnabled);
+    mwxController()->setProperty("MTKAWDLHopActive",hopActive);
+    mwxController()->setProperty("MTKAWDLHopOff",hopOff);
+    mwxController()->setProperty("MTKAWDLHopUncertain",hopUnknown);
+    mwxController()->setProperty("MTKAWDLHopCalibrated",hopReady);
+    mwxController()->setProperty("MTKAWDLHopChannel",hopChannel,32);
+    mwxController()->setProperty("MTKAWDLHopCenter",hopCenter,32);
+    mwxController()->setProperty("MTKAWDLHopOut",hs.out,64);
+    mwxController()->setProperty("MTKAWDLHopBack",hs.back,64);
+    mwxController()->setProperty("MTKAWDLHopFailed",hs.failed,64);
+    mwxController()->setProperty("MTKAWDLHopBackFailed",hs.backFailed,64);
+    mwxController()->setProperty("MTKAWDLHopLate",hs.late,64);
+    mwxController()->setProperty("MTKAWDLHopMalformed",hs.malformed,64);
+    mwxController()->setProperty("MTKAWDLHopSwitchUS",hs.switchUS,64);
+    mwxController()->setProperty("MTKAWDLHopMaxUS",hs.maxUS,64);
+    mwxController()->setProperty("MTKAWDLHopRx",hs.rx,64);
+    mwxController()->setProperty("MTKAWDLHopRx80",hs.rx80,64);
+    mwxController()->setProperty("MTKAWDLHopDrops",hs.drops,64);
+    mwxController()->setProperty("MTKAWDLHopSkipped",hs.skipped,64);
+    mwxController()->setProperty("MTKAWDLHopCanceled",hs.canceled,64);
+    mwxController()->setProperty("MTKAWDLHopPmFailed",hs.pmFailed,64);
+    mwxController()->setProperty("MTKAWDLHopSample",hs.sample,64);
+    mwxController()->setProperty("MTKAWDLHopTimeouts",hs.timeouts,64);
     mwxController()->setProperty("MTKAWDLInfraPowerSave",mwx_infra_ps(com));
     mwxController()->setProperty("MTKAWDLInfraPSSleeps",com->sc_awdl_infra_ps_sleeps,64);
     mwxController()->setProperty("MTKAWDLInfraPSWakes",com->sc_awdl_infra_ps_wakes,64);
