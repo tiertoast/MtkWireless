@@ -19,6 +19,70 @@
 extern "C" {
 #endif
 
+/* RA80O. Codes 1..19 follow Rust Refusals field order, 20..21 are
+ * timed guards, the remainder are common radio ownership checks. */
+typedef struct {
+    bool disabled;
+    bool uncalibrated;
+    bool off;
+    bool width;
+    bool block;
+    bool ns_pending;
+    bool infra_busy;
+    bool power;
+    bool system_power;
+    bool interface_down;
+    bool scan_request;
+    bool next_state;
+    bool state;
+    bool streams;
+    bool outbound;
+    bool inbound;
+    bool previous_skip;
+    bool pm_negative;
+    bool queue;
+} mtk_wlan_hop_refusals;
+typedef struct {
+    uint32_t delay_us;
+    uint8_t action, reason;
+} mtk_wlan_hop_decision;
+enum { MTK_ROUTE_HOP=0, MTK_ROUTE_ROC=1, MTK_ROUTE_WAIT=2 };
+enum {
+    MTK_REF_DISABLED=1,
+    MTK_REF_UNCALIBRATED=2,
+    MTK_REF_OFF=3,
+    MTK_REF_WIDTH=4,
+    MTK_REF_BLOCK=5,
+    MTK_REF_NSPENDING=6,
+    MTK_REF_INFRABUSY=7,
+    MTK_REF_POWER=8,
+    MTK_REF_SYSTEMPOWER=9,
+    MTK_REF_INTERFACEDOWN=10,
+    MTK_REF_SCANREQUEST=11,
+    MTK_REF_NEXTSTATE=12,
+    MTK_REF_STATE=13,
+    MTK_REF_STREAMS=14,
+    MTK_REF_OUTBOUND=15,
+    MTK_REF_INBOUND=16,
+    MTK_REF_PREVIOUSSKIP=17,
+    MTK_REF_PMNEGATIVE=18,
+    MTK_REF_QUEUE=19,
+    MTK_REF_RESTED=20,
+    MTK_REF_SETTLED=21,
+    MTK_REF_ACTIVE=22,
+    MTK_REF_UNCERTAIN=23,
+    MTK_REF_INVALIDATED=24,
+    MTK_REF_HOMECHANGED=25,
+    MTK_REF_PMLOST=26,
+    MTK_REF_ABORTPENDING=27,
+    MTK_REF_DRAINING=28,
+    MTK_REF_JOIN=29,
+    MTK_REF_SCAN=30,
+    MTK_REF_COUNT
+};
+uint64_t mtk_wlan_hop_stamp(uint64_t, uint64_t);
+mtk_wlan_hop_decision mtk_wlan_hop_admit(mtk_wlan_hop_refusals, uint64_t, uint64_t, uint64_t);
+
 /* RA80N. The action numbers are shared with awdl/hop.rs. */
 typedef struct {
     uint64_t since;

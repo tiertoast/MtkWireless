@@ -1,0 +1,35 @@
+{
+  "source": "RA80N 2026-12-21, ioreg 18:49:15 (MTKAWDL prefix omitted) and channel report",
+  "A": {
+    "InfraSlotChannel": 100,
+    "HopEnabled": 1,
+    "HopCalibrated": 1,
+    "HopSample": 3976200456,
+    "HopActive": 0,
+    "HopOff": 0,
+    "HopUncertain": 0,
+    "HopSkipped": 0,
+    "HopOut": 0,
+    "HopPmFailed": 0,
+    "ROCAbortPending": 0,
+    "InfraPowerSave": 0,
+    "InfraPSSleeps": 12398,
+    "InfraPSWakes": 12398,
+    "ROCSubmitted": 191,
+    "ROCPMBlocked": 22771,
+    "OffchanDwellMS": 18098,
+    "OffchanDwellTransitions": 16,
+    "OffchanDwellChannel": 0,
+    "widthMHz": 80
+  },
+  "B_overrides": "Transfer report. Dwell channel 44 reconstructed, internal link state inferred from successful WCL join.",
+  "B": {
+    "InfraPSSleeps": 4575,
+    "InfraPSWakes": 4575,
+    "ROCSubmitted": 94,
+    "ROCPMBlocked": 11178,
+    "OffchanDwellMS": 18098,
+    "OffchanDwellTransitions": 16,
+    "OffchanDwellChannel": 44
+  }
+}

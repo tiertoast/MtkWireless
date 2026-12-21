@@ -1,0 +1,199 @@
+// Production bodies are inserted by test-awdl-hop.py. Only the surrounding
+// driver services, transport, clock, radio state and task queue are simulated.
+#include <cassert>
+#include <initializer_list>
+#include <cstdio>
+#include <cstring>
+#include <cerrno>
+#include "mtk_wlan.h"
+#include <AWDL/AwdlProtocol.hpp>
+using IOReturn=int;
+enum { kIOReturnSuccess, kIOReturnNotReady, kIOReturnAborted, kIOReturnIOError,
+    kIOReturnNotPermitted, kIOReturnBadArgument, kIOReturnBusy };
+enum { IFF_RUNNING=1, IFF_UP=2, MWX_FLAG_SCANNING=1, MWX_FLAG_BGSCAN=2,
+    IEEE80211_M_STA=1, IEEE80211_F_RSNON=1, IEEE80211_S_AUTH=2,
+    IEEE80211_S_ASSOC=3, IEEE80211_S_RUN=4, CMD_CBW_20MHZ=0, CMD_CBW_80MHZ=2 };
+#define MWX_DEV_LOG(...) ((void)0)
+#define IEEE80211_IS_CHAN_6GHZ(c) false
+#define mwx_infra_ps(sc) ((sc)->ps)
+#define mwx_set_infra_ps(sc,value) ((sc)->ps=(value))
+struct task {};
+struct mwx_softc;
+struct MtkMwx {
+    mwx_softc *com;
+    @TIMING@
+    uint8_t awdlInfraChannel();
+    void awdlInfraSleep(uint8_t);
+    IOReturn awdlReserve(uint8_t,uint32_t,AwdlRocTiming *);
+    IOReturn baseline(uint8_t,uint32_t,AwdlRocTiming *);
+    bool awdlChannelAllowed(uint8_t ch) { return ch==44 || ch==6; }
+    uint8_t awdlSccHomeChannel() { return 44; }
+};
+struct ieee80211com {
+    int ic_opmode=IEEE80211_M_STA,ic_flags=IEEE80211_F_RSNON,ic_state=IEEE80211_S_RUN;
+    bool ic_wcl_join_requested=true,ic_wcl_scan_requested=false;
+    struct { int if_flags=IFF_RUNNING|IFF_UP; } ic_if;
+    int ic_channels[166]={};
+    struct Node { int *ni_chan; bool ni_port_valid; } bss, *ic_bss;
+    struct { int Active, ROCRefused, InfraPSRefused, InfraPSSleeps; uint64_t InfraPSAtUS; } ic_join_diag;
+};
+unsigned ieee80211_chan2ieee(ieee80211com*,int *c) { return *c; }
+struct mwx_softc {
+    ieee80211com sc_ic;
+    int sc_awdl_lock=2,sc_awdl_calls=0,sc_nswq=1,sc_ns_state=IEEE80211_S_RUN,sc_flags=0;
+    bool sc_resetting,sc_detaching,sc_sys_suspended,sc_awdl_stopping,sc_awdl_busy,ps;
+    bool sc_awdl_enabled=true,sc_awdl_ns_pending=false,sc_awdl_infra_busy=false;
+    bool sc_awdl_roc_abort_pending,sc_awdl_roc_draining,sc_awdl_roc_infra_wide;
+    uint32_t sc_awdl_epoch=3,sc_power_req=4,sc_power_done=4,sc_syspm_req=7,sc_syspm_done=7;
+    uint64_t sc_awdl_native_session=2,sc_awdl_scc_roc_left_at=0,sc_awdl_infra_ps_at=0;
+    uint64_t sc_awdl_roc_abort_retry_at,sc_awdl_token_used[256],sc_awdl_roc_queue_delay_us,
+        sc_awdl_roc_max_queue_delay_us,sc_awdl_roc_busy_blocked,sc_awdl_roc_join_blocked,
+        sc_awdl_roc_scan_blocked,sc_awdl_scc_roc_refused,sc_awdl_roc_pm_blocked,
+        sc_awdl_roc_send_failed,sc_awdl_roc_submitted,sc_awdl_infra_ps_sleeps,
+        sc_awdl_infra_ps_failed,sc_awdl_infra_ps_wakes;
+    uint8_t sc_bss_bw=2,sc_bss_center=106,sc_awdl_roc_center80=0,sc_awdl_peer_wide_channels=0;
+    struct { uint8_t num_streams=2; } sc_capa;
+    struct { unsigned mt_inuse; } sc_txwi;
+    mtkawdl::Reservation sc_awdl_roc;
+    MtkMwx::AwdlRocTiming sc_awdl_roc_timing;
+    struct { bool band2g,wide; } sc_awdl_tx_status;
+    struct { uint8_t idx=2; struct { struct { int *ni_chan; } ni; } vif_mn; } sc_awdl_vif;
+    @FIELDS@
+};
+int held, mwx_txq_lock=1, queued, sent, pm, excluded, failSend;
+bool queueOK=true;
+uint64_t stamp;
+uint8_t wire[28];
+void IOLockLock(int lock) { assert(!held); held=lock; }
+void IOLockUnlock(int lock) { assert(held==lock); held=0; }
+uint64_t mwx_awdl_now() { return stamp; }
+uint64_t mtk_join_now() { return stamp; }
+bool mwx_awdl_offchan_enabled() { return true; }
+bool mwx_awdl_channel_allowed(mwx_softc*,uint8_t c) { return c!=excluded; }
+uint8_t mwx_awdl_center80(mwx_softc*,uint8_t) { return 42; }
+bool mwx_awdl_infra_tuning(mwx_softc*,uint8_t,uint8_t&,uint8_t&) { return false; }
+int mwx_awdl_infra_pm(mwx_softc*,bool sleep) { assert(!held && sleep); ++pm; return 0; }
+int mwx_awdl_abort(mwx_softc*) { assert(!held); return 0; }
+int task_add(int,task*) { assert(held==2); if(queueOK) ++queued; return queueOK; }
+int mwx_mcu_send_msg(mwx_softc *s,int cmd,uint8_t *p,size_t n,void*) {
+    assert(!held && !queued && !s->sc_hop.active && cmd==0x00020027 && n==sizeof(wire));
+    memcpy(wire,p,n); ++sent; return failSend;
+}
+void IOSleep(int ms) { assert(!held && ms==1 && stamp<500000); stamp+=1000; }
+int mwx_hop_send(mwx_softc *s,uint8_t seq) {
+    assert(!held && s->sc_hop.pm==1 && (seq==13 || seq==14));
+    s->sc_hop.received=++stamp; s->sc_hop.response=1; return 0;
+}
+static bool mwx_awdl_current(mwx_softc *,uint32_t);
+@HAL@
+@BASELINE@
+void setup(mwx_softc &s,bool transfer) {
+    s={};
+    stamp=200000;
+    queued=sent=pm=excluded=failSend=0; queueOK=true;
+    auto &ic=s.sc_ic;
+    auto &h=s.sc_hop;
+    int target=44;
+    @FIXTURE@
+    assert(target==44 && ic.ic_channels[100]==100 && s.sc_bss_bw==CMD_CBW_80MHZ);
+    assert(ic.ic_wcl_join_requested && h.stats.sample==0xed000108 && !h.stats.out);
+    assert(s.sc_awdl_infra_ps_sleeps==s.sc_awdl_infra_ps_wakes && !s.ps);
+    ic.bss={&ic.ic_channels[100],true}; ic.ic_bss=&ic.bss;
+}
+int main() {
+    mwx_softc s={};
+    MtkMwx m{&s};
+    MtkMwx::AwdlRocTiming t={};
+    auto &h=s.sc_hop;
+    auto &ic=s.sc_ic;
+    for(bool transfer : {false,true}) {
+        setup(s,transfer);
+        assert(mwx_hop_advertised(&s,100,44)==42);
+        m.awdlInfraSleep(44);
+        assert(pm==1 && s.ps);
+        stamp+=2000;
+        assert(m.awdlReserve(44,87,&t)==0 && !sent && queued==1 && h.stats.dispatched==1);
+        assert(h.center==42 && t.pmAtUS==200000 && !h.stats.lastRefusal && h.active);
+        h.pm=1;
+        mwx_hop_worker(&s);
+        assert(h.stats.out==1 && h.stats.back==1 && !h.active && !held);
+    }
+    uint8_t reference[28];
+    for(int wide=0;wide<=1;++wide) {
+        setup(s,true);
+        s.sc_awdl_peer_wide_channels=wide ? 4 : 0;
+        h.enabled=false;
+        m.awdlInfraSleep(44); stamp+=2000;
+        assert(m.baseline(44,500,&t)==0 && pm==1 && sent==1);
+        memcpy(reference,wire,sizeof(wire));
+        assert(wire[10]==44 && wire[13]==wide*2 && wire[20]==44 && wire[21]==1);
+        for(int code=1;code<=MTK_REF_QUEUE;++code) {
+            setup(s,true);
+            s.sc_awdl_peer_wide_channels=wide ? 4 : 0;
+            m.awdlInfraSleep(44); stamp+=2000;
+            switch(code) {
+            case MTK_REF_DISABLED: h.enabled=false; break;
+            case MTK_REF_UNCALIBRATED: h.calibrated=false; break;
+            case MTK_REF_OFF: h.off=true; break;
+            case MTK_REF_WIDTH: s.sc_bss_bw=3; break;
+            case MTK_REF_BLOCK: excluded=36; break;
+            case MTK_REF_NSPENDING: s.sc_awdl_ns_pending=true; break;
+            case MTK_REF_INFRABUSY: s.sc_awdl_infra_busy=true; break;
+            case MTK_REF_POWER: ++s.sc_power_req; break;
+            case MTK_REF_SYSTEMPOWER: ++s.sc_syspm_req; break;
+            case MTK_REF_INTERFACEDOWN: ic.ic_if.if_flags=IFF_RUNNING; break;
+            case MTK_REF_SCANREQUEST: ic.ic_wcl_scan_requested=true; break;
+            case MTK_REF_NEXTSTATE: s.sc_ns_state=1; break;
+            case MTK_REF_STREAMS: s.sc_capa.num_streams=0; break;
+            case MTK_REF_INBOUND: s.sc_bss_center=42; break;
+            case MTK_REF_PREVIOUSSKIP: h.preferRoc=true; break;
+            case MTK_REF_PMNEGATIVE: h.pm=2; break;
+            case MTK_REF_QUEUE: queueOK=false; break;
+            // Non-RUN loses home first. Outbound validation cannot fail
+            // independently with a legal centre and valid stream count.
+            default: continue;
+            }
+            assert(m.awdlReserve(44,500,&t)==0);
+            assert(!memcmp(reference,wire,sizeof(wire)) && sent==1 && pm==1 && !queued);
+            assert(h.stats.lastRefusal==unsigned(code) && h.stats.refused[code]==1);
+            assert(h.stats.rocFallback==1 && !h.stats.dispatched && !h.active && !h.preferRoc);
+            assert(t.pmAtUS==200000 && t.token==1 && t.channel==44 && t.infraChannel==100);
+        }
+    }
+    setup(s,true);
+    h.returned=UINT64_MAX;
+    m.awdlInfraSleep(44);
+    assert(!pm && h.returned==stamp && h.stats.lastRefusal==MTK_REF_RESTED);
+    stamp+=99999;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && !pm);
+    ++stamp;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && pm==1); // ordinary PM lead
+    stamp+=2000;
+    s.sc_awdl_scc_roc_left_at=UINT64_MAX;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && h.stats.lastRefusal==MTK_REF_SETTLED);
+    stamp+=2999;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && !queued);
+    ++stamp;
+    assert(m.awdlReserve(44,87,&t)==0 && queued==1 && pm==1);
+    mwx_hop_worker(&s); // no positive PM, skip the visit
+    assert(h.stats.skipped==1 && h.preferRoc && !h.active);
+    stamp+=100000; queued=0;
+    failSend=1;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnIOError && h.preferRoc && !h.stats.rocFallback);
+    failSend=0;
+    assert(m.awdlReserve(44,87,&t)==0 && !h.preferRoc && h.stats.rocFallback==1);
+    setup(s,true);
+    ic.bss.ni_port_valid=false;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && s.sc_awdl_roc_join_blocked==1);
+    ic.bss.ni_port_valid=true;
+    s.sc_flags=MWX_FLAG_BGSCAN;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && s.sc_awdl_roc_scan_blocked==1);
+    s.sc_flags=0; h.uncertain=true;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && h.stats.lastRefusal==MTK_REF_UNCERTAIN);
+    h.uncertain=false; h.active=true;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotReady && h.stats.lastRefusal==MTK_REF_ACTIVE);
+    h.active=false; *ic.bss.ni_chan=44;
+    assert(m.awdlReserve(44,87,&t)==kIOReturnNotPermitted && s.sc_awdl_scc_roc_refused==1);
+    assert(!held && !pm && !sent && !queued && !s.sc_awdl_calls && !s.sc_awdl_busy);
+    puts("RA80O A/B, dispatch, same-call ROC, PM, timing, ownership and SCC PASS");
+}

@@ -104,3 +104,55 @@ with tempfile.TemporaryDirectory() as work:
                     '-Ikext/include','-Ikext/Wifi','-Ikext/Wifi/vendor/include',
                     cpp,lib/'debug/libmtk_ffi.a','-o',exe],cwd=root,check=True)
     subprocess.run([exe],check=True)
+
+# Exercise the real admission and worker together. The original twelve
+# scenarios above still isolate just the asynchronous worker.
+import json
+import sys
+fixtures=root/'scripts/fixtures'
+capture=json.loads((fixtures/'awdl-ra80n.json').read_text())
+a=capture['A']
+b=dict(a,**capture['B'])
+mapping={
+    'InfraSlotChannel':'ic.ic_channels[100]', 'HopEnabled':'h.enabled',
+    'HopCalibrated':'h.calibrated', 'HopSample':'h.stats.sample',
+    'HopActive':'h.active', 'HopOff':'h.off', 'HopUncertain':'h.uncertain',
+    'HopSkipped':'h.stats.skipped', 'HopOut':'h.stats.out', 'HopPmFailed':'h.stats.pmFailed',
+    'ROCAbortPending':'s.sc_awdl_roc_abort_pending', 'InfraPowerSave':'s.ps',
+    'InfraPSSleeps':'s.sc_awdl_infra_ps_sleeps','InfraPSWakes':'s.sc_awdl_infra_ps_wakes',
+    'ROCSubmitted':'s.sc_awdl_roc_submitted','ROCPMBlocked':'s.sc_awdl_roc_pm_blocked',
+}
+assert a['widthMHz']==b['widthMHz']==80 and not a['OffchanDwellChannel']
+assert b['OffchanDwellMS'] and b['OffchanDwellTransitions'] and b['OffchanDwellChannel']==44
+values=[f'{field}=transfer ? {int(b[key])} : {int(a[key])};' for key,field in mapping.items()]
+values+=['s.sc_bss_bw=CMD_CBW_80MHZ;',f'if(transfer) target={int(b["OffchanDwellChannel"])};']
+cpp_path=Path('kext/Wifi/vendor/SimpleMtkWlan/hal_mwx/MtkMwx.cpp')
+hpp=(root/cpp_path.with_suffix('.hpp')).read_text()
+timing=hpp[hpp.index('struct AwdlRocTiming {'):hpp.index('    bool awdlRocTimingSnapshot')]
+start,end='IOReturn MtkMwx::awdlReserve(', 'bool MtkMwx::awdlCanTransmit('
+hal='\n'.join([
+    extract('class MwxAwdlCall {','static const uint32_t mwx_awdl_filter_mask'),
+    extract('static uint8_t mwx_awdl_infra_channel(mwx_softc *sc)\n{','// Callers hold the controller gate and AWDL lock.'),
+    extract('static const uint32_t mwxAwdlOffChannelMaxMs =',';',)+';',
+    extract('static uint8_t mwx_awdl_vht80_bit(uint8_t channel)\n{','static int mwx_hop_send('),
+    worker, extract('void MtkMwx::awdlInfraSleep(', 'void MtkMwx::awdlInfraWakeIfIdle('),
+    extract(start,end),
+])
+if '--ra80l' in sys.argv:
+    old=subprocess.check_output(['git','show',f'bd024a5:{cpp_path}'],cwd=root,text=True)
+    reference=old[old.index(start):old.index(end,old.index(start))].replace('MtkMwx::awdlReserve','MtkMwx::baseline')
+    print('Reference: RA80L bd024a5 awdlReserve',flush=True)
+else:
+    reference=extract(start,end).replace('MtkMwx::awdlReserve','MtkMwx::baseline')
+    print('Reference: local ROC with direct path disabled',flush=True)
+code=(fixtures/'awdl-admission.cpp.in').read_text()
+for name,body in dict(TIMING=timing,FIELDS=fields,FIXTURE='\n'.join(values),HAL=hal,BASELINE=reference).items():
+    code=code.replace('@'+name+'@',body)
+with tempfile.TemporaryDirectory() as work:
+    cpp=Path(work)/'admission.cpp'
+    cpp.write_text(code)
+    exe=cpp.with_suffix('')
+    subprocess.run(['clang++','-std=c++14','-Wall','-Wextra','-fsanitize=address,undefined',
+                    '-Ikext/include','-Ikext/Wifi','-Ikext/Wifi/vendor/include',
+                    cpp,lib/'debug/libmtk_ffi.a','-o',exe],cwd=root,check=True)
+    subprocess.run([exe],check=True)

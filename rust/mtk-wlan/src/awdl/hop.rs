@@ -45,14 +45,117 @@ pub fn reply(eid: u8, ext: u8, payload: &[u8]) -> Result<u8> {
     Ok(if r.le32()? == 0 { 1 } else { 2 })
 }
 
+/// RA80O. The HAL owns the radio lease. These are vetoes of the
+/// optimisation only, in stable diagnostic order (one-based codes).
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Refusals {
+    pub disabled: bool,
+    pub uncalibrated: bool,
+    pub off: bool,
+    pub width: bool,
+    pub block: bool,
+    pub ns_pending: bool,
+    pub infra_busy: bool,
+    pub power: bool,
+    pub system_power: bool,
+    pub interface_down: bool,
+    pub scan_request: bool,
+    pub next_state: bool,
+    pub state: bool,
+    pub streams: bool,
+    pub outbound: bool,
+    pub inbound: bool,
+    pub previous_skip: bool,
+    pub pm_negative: bool,
+    pub queue: bool,
+}
+
+pub const HOP: u8 = 0;
+pub const ROC: u8 = 1;
+pub const WAIT: u8 = 2;
+pub const RESTED: u8 = 20;
+pub const SETTLED: u8 = 21;
+
+#[repr(C)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub delay_us: u32,
+    pub action: u8,
+    pub reason: u8,
+}
+
+/// Rebase a future event once under the owner's lock. Do not refresh it
+/// on ordinary retries. Zero means no event.
+pub fn stamp(now: u64, event: u64) -> u64 {
+    event.min(now)
+}
+
+fn remaining(now: u64, event: u64, budget: u64) -> u32 {
+    if event == 0 {
+        0
+    } else {
+        budget.saturating_sub(now.saturating_sub(event)) as u32
+    }
+}
+
+pub fn admit(r: Refusals, now: u64, returned: u64, left: u64) -> Decision {
+    let home = remaining(now, returned, 100_000);
+    let guard = remaining(now, left, 3_000);
+    let vetoes = [
+        r.disabled,
+        r.uncalibrated,
+        r.off,
+        r.width,
+        r.block,
+        r.ns_pending,
+        r.infra_busy,
+        r.power,
+        r.system_power,
+        r.interface_down,
+        r.scan_request,
+        r.next_state,
+        r.state,
+        r.streams,
+        r.outbound,
+        r.inbound,
+        r.previous_skip,
+        r.pm_negative,
+        r.queue,
+    ];
+    let veto = vetoes.iter().position(|v| *v);
+    // Rest applies to all visits. Settling after a firmware ROC protects
+    // a direct switch only. A fallback retains the ordinary ROC semantics.
+    if home != 0 || (guard != 0 && veto.is_none()) {
+        let settling = veto.is_none() && guard > home;
+        return Decision {
+            delay_us: if settling { guard } else { home },
+            action: WAIT,
+            reason: if settling { SETTLED } else { RESTED },
+        };
+    }
+    match veto {
+        Some(i) => Decision {
+            delay_us: 0,
+            action: ROC,
+            reason: i as u8 + 1,
+        },
+        None => Decision {
+            delay_us: 0,
+            action: HOP,
+            reason: 0,
+        },
+    }
+}
+
 pub fn rested(now: u64, returned: u64) -> bool {
-    returned == 0 || now.saturating_sub(returned) >= 100_000
+    remaining(now, returned, 100_000) == 0
 }
 
 /// Keep the same 3 ms post-ROC guard as SCC. The firmware does not
 /// provide a separate RF position notification on an abort.
 pub fn settled(now: u64, left: u64) -> bool {
-    left == 0 || now.saturating_sub(left) >= 3_000
+    remaining(now, left, 3_000) == 0
 }
 
 #[repr(C)]
@@ -245,5 +348,75 @@ mod tests {
         c.phase = OPEN;
         assert_eq!(c.step(2, true, false, 1, 0), CLOSE);
         assert_eq!(c.step(3, true, true, 1, 0), BACK);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn every_veto_set_makes_progress() {
+        let now = 200_000;
+        for bits in 0..(1u32 << 19) {
+            let r = Refusals {
+                disabled: bits & (1 << 0) != 0,
+                uncalibrated: bits & (1 << 1) != 0,
+                off: bits & (1 << 2) != 0,
+                width: bits & (1 << 3) != 0,
+                block: bits & (1 << 4) != 0,
+                ns_pending: bits & (1 << 5) != 0,
+                infra_busy: bits & (1 << 6) != 0,
+                power: bits & (1 << 7) != 0,
+                system_power: bits & (1 << 8) != 0,
+                interface_down: bits & (1 << 9) != 0,
+                scan_request: bits & (1 << 10) != 0,
+                next_state: bits & (1 << 11) != 0,
+                state: bits & (1 << 12) != 0,
+                streams: bits & (1 << 13) != 0,
+                outbound: bits & (1 << 14) != 0,
+                inbound: bits & (1 << 15) != 0,
+                previous_skip: bits & (1 << 16) != 0,
+                pm_negative: bits & (1 << 17) != 0,
+                queue: bits & (1 << 18) != 0,
+            };
+            let expected = if bits == 0 { HOP } else { ROC };
+            for (returned, left) in [(0, 0), (now, 0), (0, now), (now, now), (now - 99_999, now)] {
+                let d = admit(r, now, returned, left);
+                let due = now + u64::from(d.delay_us);
+                if d.action == WAIT {
+                    assert!((1..=100_000).contains(&d.delay_us));
+                    assert!(matches!(d.reason, RESTED | SETTLED));
+                    assert_eq!(admit(r, due - 1, returned, left).delay_us, 1);
+                } else {
+                    assert_eq!(d.delay_us, 0);
+                }
+                let done = admit(r, due, returned, left);
+                assert_eq!(done.action, expected);
+                assert_eq!(
+                    done.reason,
+                    if bits == 0 {
+                        0
+                    } else {
+                        bits.trailing_zeros() as u8 + 1
+                    }
+                );
+                assert_eq!(done.delay_us, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_does_not_restart_the_budget() {
+        let mut event = u64::MAX;
+        for delta in 0..=100_000 {
+            let now = 42 + delta;
+            event = stamp(now, event);
+            assert_eq!(event, 42);
+            let d = admit(Refusals::default(), now, event, event);
+            assert_eq!(d.delay_us as u64, 100_000 - delta);
+            assert_eq!(rested(now, event), delta == 100_000);
+            assert_eq!(settled(now, event), delta >= 3_000);
+        }
     }
 }

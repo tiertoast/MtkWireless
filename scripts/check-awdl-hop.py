@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted source guard for RA80N. This is not a general C++ verifier."""
+"""Targeted source guard for RA80N and RA80O. This is not a general C++ verifier."""
 from pathlib import Path
 import re
 import sys
@@ -54,9 +54,22 @@ for fn in ['awdlReserve','awdlInfraWakeIfIdle','mwx_awdl_quiesce','mwx_awdl_abor
     check(fn)
 if errors:
     raise SystemExit('\n'.join(errors))
-for fn in ['mwx_hop_worker','mwx_hop_center','mwx_hop_ready_locked','mwx_hop_dispatch',
+reserve=body('awdlReserve')
+if 'ic_wcl_join_requested' in body('mwx_hop_ready_locked') or 'return mwx_hop_dispatch' in reserve:
+    errors.append('persistent join request or missing same-call fallback')
+if 'MTK_ROUTE_ROC' not in reserve or 'mtk_wlan_hop_admit' not in body('mwx_hop_dispatch'):
+    errors.append('missing Rust admission or ROC route')
+if errors:
+    raise SystemExit('\n'.join(errors))
+for fn in ['awdlInfraSleep','mwx_hop_refused_locked','mwx_hop_hold_locked',
+           'mwx_hop_advertised','mwx_hop_owner_locked','mwx_hop_inputs_locked','mwx_hop_worker','mwx_hop_center','mwx_hop_ready_locked','mwx_hop_dispatch',
            'mwx_hop_send','mwx_dma_tx_enqueue','mwx_dma_tx_enqueue_locked','mwx_mcu_alloc_msg']:
     check(fn)
+if 'ic_wcl_join_requested' in body('mwx_hop_inputs_locked') + body('mwx_hop_owner_locked'):
+    errors.append('WCL join intent is not a transition')
+dispatch=body('mwx_hop_dispatch')
+if not 0 <= dispatch.find('task_add(') < dispatch.find('h.active=true'):
+    errors.append('intent published before successful enqueue')
 ring = body('mwx_mcu_send_mbuf')
 prefix = ring.split('if(directSeq)')[0]
 fast = re.search(r'if\(directSeq\)\s*\{([^{}]*)\}',ring)
@@ -66,4 +79,4 @@ if 'NULL,seq)' not in body('mwx_hop_send') or 'sc_mcu_seq>=MTK_HOP_OUT' not in b
     errors.append('lost sequence isolation')
 if errors:
     raise SystemExit('\n'.join(errors))
-print("RA80N lock and wait checks PASS")
+print("RA80O admission, lock and wait checks PASS")

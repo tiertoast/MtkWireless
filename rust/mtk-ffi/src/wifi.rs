@@ -893,3 +893,31 @@ fn hop_contract() {
         5
     );
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_stamp(now: u64, event: u64) -> u64 {
+    hop::stamp(now, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mtk_wlan_hop_admit(
+    r: hop::Refusals,
+    now: u64,
+    returned: u64,
+    left: u64,
+) -> hop::Decision {
+    hop::admit(r, now, returned, left)
+}
+
+#[test]
+fn admission_contract() {
+    assert_eq!(core::mem::size_of::<hop::Refusals>(), 19);
+    assert_eq!(core::mem::size_of::<hop::Decision>(), 8);
+    assert_eq!(core::mem::offset_of!(hop::Decision, reason), 5);
+    let r = hop::Refusals {
+        queue: true,
+        ..Default::default()
+    };
+    let d = mtk_wlan_hop_admit(r, 100, 0, 0);
+    assert_eq!((d.action, d.reason), (hop::ROC, 19));
+}

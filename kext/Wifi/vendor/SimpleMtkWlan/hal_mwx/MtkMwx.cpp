@@ -553,7 +553,7 @@ struct mwx_softc {
     // are immutable from dispatch to worker retirement.
     struct task sc_hop_task;
     struct {
-        bool enabled, calibrated, active, cancel, off, uncertain;
+        bool enabled, calibrated, active, cancel, off, uncertain, preferRoc;
         uint8_t expected, response, pm, center, txChannel;
         uint32_t epoch;
         uint64_t generation, returned, sent, received;
@@ -562,6 +562,7 @@ struct mwx_softc {
         struct {
             uint64_t out, back, failed, backFailed, late, malformed, switchUS, maxUS;
             uint64_t rx, rx80, drops, skipped, canceled, pmFailed, sample, timeouts;
+            uint64_t refused[MTK_REF_COUNT], lastRefusal, rocFallback, dispatched;
         } stats;
     } sc_hop;
     MtkMwx::AwdlRocTiming sc_awdl_roc_timing;
@@ -1082,6 +1083,8 @@ void	mwx_stop(struct ifnet *);
 static void mwx_hop_worker(void *);
 static uint64_t mwx_awdl_now();
 static bool mwx_awdl_channel_allowed(mwx_softc *,uint8_t);
+static_assert(sizeof(mtk_wlan_hop_refusals)==19 && sizeof(mtk_wlan_hop_decision)==8 &&
+    offsetof(mtk_wlan_hop_decision,reason)==5,"hop admission ABI");
 static_assert(sizeof(mtk_wlan_hop_clock)==16 && offsetof(mtk_wlan_hop_clock,phase)==12,
     "hop clock ABI");
 static void mwx_awdl_quiesce(struct mwx_softc *, bool drainCalls=true);
@@ -11440,12 +11443,6 @@ static uint8_t mwx_awdl_vht80_bit(uint8_t channel)
 // changes tuning. No entry to the workloop or synchronous MCU waiter.
 static uint8_t mwx_hop_center(mwx_softc *sc,uint8_t infra,uint8_t channel)
 {
-    if(!sc->sc_hop.enabled || !mwx_awdl_offchan_enabled()) return 0;
-    IOLockLock(sc->sc_awdl_lock);
-    const bool ready=sc->sc_hop.calibrated && !sc->sc_hop.off &&
-        !sc->sc_hop.uncertain && sc->sc_bss_bw<=CMD_CBW_80MHZ;
-    IOLockUnlock(sc->sc_awdl_lock);
-    if(!ready) return 0;
     uint8_t mask=0;
     constexpr uint8_t channels[]={36,40,44,48,149,153,157,161};
     for(uint8_t c : channels)
@@ -11453,38 +11450,121 @@ static uint8_t mwx_hop_center(mwx_softc *sc,uint8_t infra,uint8_t channel)
     return mtk_wlan_hop_center(infra,channel,mask);
 }
 
-// Requires sc_awdl_lock. In particular do not call MwxAwdlOperation::valid().
+static uint8_t mwx_hop_advertised(mwx_softc *sc,uint8_t infra,uint8_t channel)
+{
+    if(!sc->sc_hop.enabled || !mwx_awdl_offchan_enabled()) return 0;
+    IOLockLock(sc->sc_awdl_lock);
+    const bool ready=sc->sc_hop.calibrated && !sc->sc_hop.off &&
+        !sc->sc_hop.uncertain && sc->sc_bss_bw<=CMD_CBW_80MHZ;
+    IOLockUnlock(sc->sc_awdl_lock);
+    if(!ready) return 0;
+    return mwx_hop_center(sc,infra,channel);
+}
+
+// These helpers require sc_awdl_lock. Do not call operation.valid() here.
+static void mwx_hop_refused_locked(mwx_softc *sc,uint8_t reason)
+{
+    auto &stats=sc->sc_hop.stats;
+    if(reason && reason<MTK_REF_COUNT) {
+        ++stats.refused[reason];
+        stats.lastRefusal=reason;
+    }
+}
+
+static uint8_t mwx_hop_hold_locked(mwx_softc *sc)
+{
+    auto &h=sc->sc_hop;
+    if(h.active) return MTK_REF_ACTIVE;
+    if(h.uncertain) return MTK_REF_UNCERTAIN;
+    if(!h.enabled) return 0;
+    const uint64_t now=mwx_awdl_now();
+    h.returned=mtk_wlan_hop_stamp(now,h.returned);
+    return mtk_wlan_hop_admit({},now,h.returned,0).reason;
+}
+
+// A fallback cannot take ownership from another operation, revive an
+// invalidated lease or retune a radio whose return is still unconfirmed.
+static uint8_t mwx_hop_owner_locked(mwx_softc *sc,uint32_t epoch,uint8_t infra)
+{
+    if(sc->sc_awdl_epoch!=epoch || !sc->sc_awdl_enabled || sc->sc_awdl_stopping ||
+       sc->sc_detaching || sc->sc_resetting || sc->sc_sys_suspended) return MTK_REF_INVALIDATED;
+    if(sc->sc_hop.active) return MTK_REF_ACTIVE;
+    if(sc->sc_hop.uncertain) return MTK_REF_UNCERTAIN;
+    if(mwx_awdl_infra_joining(sc)) return MTK_REF_JOIN;
+    if(sc->sc_flags & (MWX_FLAG_SCANNING|MWX_FLAG_BGSCAN)) return MTK_REF_SCAN;
+    if(mwx_awdl_infra_channel(sc)!=infra) return MTK_REF_HOMECHANGED;
+    if(!mwx_infra_ps(sc)) return MTK_REF_PMLOST;
+    if(sc->sc_awdl_roc_abort_pending) return MTK_REF_ABORTPENDING;
+    if(sc->sc_awdl_roc_draining) return MTK_REF_DRAINING;
+    return 0;
+}
+
+// WCL keeps its join request set after success. Use the actual link
+// transition and RSN port instead. A logical scan only vetoes direct RF.
+static mtk_wlan_hop_refusals mwx_hop_inputs_locked(mwx_softc *sc)
+{
+    mtk_wlan_hop_refusals r={};
+    r.ns_pending=sc->sc_awdl_ns_pending;
+    r.infra_busy=sc->sc_awdl_infra_busy;
+    r.power=sc->sc_power_req!=sc->sc_power_done;
+    r.system_power=sc->sc_syspm_req!=sc->sc_syspm_done;
+    r.interface_down=(sc->sc_ic.ic_if.if_flags & (IFF_RUNNING|IFF_UP))!=(IFF_RUNNING|IFF_UP);
+    r.scan_request=sc->sc_ic.ic_wcl_scan_requested;
+    r.next_state=sc->sc_ns_state!=IEEE80211_S_RUN;
+    r.state=sc->sc_ic.ic_state!=IEEE80211_S_RUN;
+    return r;
+}
+
 static bool mwx_hop_ready_locked(mwx_softc *sc,uint32_t epoch)
 {
     return sc->sc_awdl_epoch==epoch && sc->sc_awdl_enabled && !sc->sc_awdl_stopping &&
         !sc->sc_detaching && !sc->sc_resetting && !sc->sc_sys_suspended &&
-        !sc->sc_awdl_ns_pending && !sc->sc_awdl_infra_busy &&
-        sc->sc_power_req==sc->sc_power_done && sc->sc_syspm_req==sc->sc_syspm_done &&
-        (sc->sc_ic.ic_if.if_flags & (IFF_RUNNING|IFF_UP))==(IFF_RUNNING|IFF_UP) &&
-        !(sc->sc_flags & (MWX_FLAG_SCANNING|MWX_FLAG_BGSCAN)) &&
-        !sc->sc_ic.ic_wcl_scan_requested && !sc->sc_ic.ic_wcl_join_requested &&
-        sc->sc_ns_state==IEEE80211_S_RUN && sc->sc_ic.ic_state==IEEE80211_S_RUN &&
-        mwx_infra_ps(sc);
+        !(sc->sc_flags & (MWX_FLAG_SCANNING|MWX_FLAG_BGSCAN)) && mwx_infra_ps(sc) &&
+        mtk_wlan_hop_admit(mwx_hop_inputs_locked(sc),0,0,0).action==MTK_ROUTE_HOP;
 }
 
-static IOReturn mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
+// A revoked lease is not a timed admission decision.
+static constexpr uint8_t mwxHopRevoked=0xff;
+static uint8_t mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     uint8_t infra,uint8_t channel,uint8_t center,uint32_t ms,MtkMwx::AwdlRocTiming *timing)
 {
     auto &h=sc->sc_hop;
     IOLockLock(sc->sc_awdl_lock);
+    const uint8_t blocked=mwx_hop_owner_locked(sc,epoch,infra);
+    if(blocked) {
+        mwx_hop_refused_locked(sc,blocked);
+        IOLockUnlock(sc->sc_awdl_lock);
+        return mwxHopRevoked;
+    }
     const uint64_t now=mwx_awdl_now();
     const uint8_t streams=sc->sc_capa.num_streams;
     const uint8_t width=sc->sc_bss_bw;
-    if(h.active || h.off || h.uncertain || !h.calibrated || !mwx_hop_ready_locked(sc,epoch) ||
-       mwx_awdl_infra_channel(sc)!=infra || mwx_awdl_infra_joining(sc) ||
-       sc->sc_awdl_roc_abort_pending || sc->sc_awdl_roc_draining ||
-       !mtk_wlan_hop_rested(now,h.returned) ||
-       !mtk_wlan_hop_settled(now,sc->sc_awdl_scc_roc_left_at) ||
-       !mtk_wlan_hop_build(&h.outbound,channel,CMD_CBW_80MHZ,center,streams) ||
-       !mtk_wlan_hop_build(&h.inbound,infra,width,width ? sc->sc_bss_center : infra,streams)) {
-        IOLockUnlock(sc->sc_awdl_lock);
-        return kIOReturnNotReady;
+    auto r=mwx_hop_inputs_locked(sc);
+    r.disabled=!h.enabled;
+    r.uncalibrated=!h.calibrated;
+    r.off=h.off;
+    r.width=width>CMD_CBW_80MHZ;
+    r.block=!center;
+    r.streams=streams<1 || streams>2;
+    r.outbound=!mtk_wlan_hop_build(&h.outbound,channel,CMD_CBW_80MHZ,center,streams);
+    r.inbound=!mtk_wlan_hop_build(&h.inbound,infra,width,width ? sc->sc_bss_center : infra,streams);
+    r.previous_skip=h.preferRoc;
+    r.pm_negative=h.pm==2;
+    auto &left=sc->sc_awdl_scc_roc_left_at;
+    left=mtk_wlan_hop_stamp(now,left);
+    auto d=mtk_wlan_hop_admit(r,now,h.returned,left);
+    // taskq drops its lock before invoking the worker, which must acquire
+    // sc_awdl_lock to consume the intent. Publish only after enqueue succeeds.
+    if(d.action==MTK_ROUTE_HOP && !task_add(sc->sc_nswq,&sc->sc_hop_task)) {
+        r.queue=true;
+        d=mtk_wlan_hop_admit(r,now,h.returned,left);
     }
+    if(d.action!=MTK_ROUTE_HOP) {
+        mwx_hop_refused_locked(sc,d.reason);
+        IOLockUnlock(sc->sc_awdl_lock);
+        return d.action;
+    }
+    ++h.stats.dispatched;
     // Change the shared TX context on the service gate, never from the
     // worker. The reservation is pending, so these fields cannot permit TX.
     sc->sc_awdl_tx_status.band2g=false;
@@ -11509,19 +11589,11 @@ static IOReturn mwx_hop_dispatch(mwx_softc *sc,uint32_t epoch,uint8_t token,
     t.channel=channel;
     t.infraChannel=infra;
     t.token=token;
-    // taskq_run drops its queue lock before calling us. Serialize enqueue
-    // with quiesce so a queued owner can always be removed by task_del.
-    const bool queued=task_add(sc->sc_nswq,&sc->sc_hop_task)!=0;
-    if(!queued) {
-        sc->sc_awdl_roc.cancel();
-        h.active=false;
-        ++h.stats.skipped;
-    }
     t.queueReturnedAtUS=mwx_awdl_now();
-    t.queueStatus=queued ? 0 : EBUSY;
+    t.queueStatus=0;
     if(timing) *timing=t;
     IOLockUnlock(sc->sc_awdl_lock);
-    return queued ? kIOReturnSuccess : kIOReturnNotReady;
+    return MTK_ROUTE_HOP;
 }
 
 static int mwx_hop_send(mwx_softc *sc,uint8_t seq)
@@ -11594,6 +11666,7 @@ static void mwx_hop_worker(void *arg)
                 ++h.stats.back;
                 sc->sc_awdl_scc_roc_left_at=now;
             } else if(action==MTK_HOP_SKIP) {
+                h.preferRoc=true;
                 ++h.stats.skipped;
                 if(h.pm!=1) ++h.stats.pmFailed;
             } else {
@@ -11653,7 +11726,7 @@ uint8_t MtkMwx::awdlVht80Channels(const uint8_t *peer,uint8_t peerChannels)
     if(com->sc_hop.enabled && (ic.ic_vht_rx_mcs_map&0xf)==0xa) {
         constexpr uint8_t list[]={36,40,44,48,149,153,157,161};
         for(uint8_t c : list) {
-            if((peerChannels&mwx_awdl_vht80_bit(c)) && mwx_hop_center(com,awdlInfraChannel(),c))
+            if((peerChannels&mwx_awdl_vht80_bit(c)) && mwx_hop_advertised(com,awdlInfraChannel(),c))
                 advertised|=mwx_awdl_vht80_bit(c);
         }
     }
@@ -11785,8 +11858,8 @@ void MtkMwx::awdlInfraSleep(uint8_t channel)
     }
     if(com->sc_hop.enabled) {
         IOLockLock(com->sc_awdl_lock);
-        const bool hold=com->sc_hop.active || com->sc_hop.uncertain ||
-            !mtk_wlan_hop_rested(mwx_awdl_now(),com->sc_hop.returned);
+        const uint8_t hold=mwx_hop_hold_locked(com);
+        if(hold) mwx_hop_refused_locked(com,hold);
         IOLockUnlock(com->sc_awdl_lock);
         if(hold) return;
     }
@@ -11817,6 +11890,7 @@ void MtkMwx::awdlInfraWakeIfIdle()
         com->sc_awdl_roc.cancel();
         h.active=false;
         h.returned=now;
+        h.preferRoc=true;
         ++h.stats.skipped;
     }
     if(h.active || h.uncertain) {
@@ -12847,8 +12921,9 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
         ++com->sc_awdl_roc_scan_blocked; return kIOReturnNotReady;
     }
     IOLockLock(com->sc_awdl_lock);
-    if(com->sc_hop.active || com->sc_hop.uncertain ||
-       (com->sc_hop.enabled && !mtk_wlan_hop_rested(mwx_awdl_now(),com->sc_hop.returned))) {
+    const uint8_t hold=mwx_hop_hold_locked(com);
+    if(hold) {
+        mwx_hop_refused_locked(com,hold);
         IOLockUnlock(com->sc_awdl_lock);
         return kIOReturnNotReady;
     }
@@ -12904,9 +12979,15 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     }
     if(com->sc_awdl_token_used[token] && now-com->sc_awdl_token_used[token]<mtkawdl::rocTokenQuarantineUs)
         return kIOReturnBusy;
-    const uint8_t direct=mwx_hop_center(com,infra,channel);
-    if(direct)
-        return mwx_hop_dispatch(com,operation.epoch,token,infra,channel,direct,durationMs,timing);
+    const bool candidate=infra>=36 && infra<=165 && channel>=36 && channel!=infra;
+    if(candidate) {
+        const uint8_t center=com->sc_hop.enabled ? mwx_hop_center(com,infra,channel) : 0;
+        const uint8_t route=mwx_hop_dispatch(com,operation.epoch,token,infra,channel,center,durationMs,timing);
+        if(route==MTK_ROUTE_HOP) return kIOReturnSuccess;
+        if(route==MTK_ROUTE_WAIT) return kIOReturnNotReady;
+        if(route!=MTK_ROUTE_ROC) return kIOReturnAborted;
+        // Same lease, PM, token and duration. Continue into the RA80L acquire.
+    }
     uint8_t request[28]={};
     mtkawdl::put16(request+6,24);
     request[8]=com->sc_awdl_vif.idx; request[9]=token;
@@ -12929,7 +13010,14 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     com->sc_awdl_vif.vif_mn.ni.ni_chan=&com->sc_ic.ic_channels[channel];
     mtkawdl::put32(request+20,durationMs); request[24]=0xff;
     IOLockLock(com->sc_awdl_lock);
-    if(com->sc_awdl_epoch!=operation.epoch || com->sc_awdl_stopping) {
+    if(candidate) {
+        const uint8_t blocked=mwx_hop_owner_locked(com,operation.epoch,infra);
+        if(blocked) {
+            mwx_hop_refused_locked(com,blocked);
+            IOLockUnlock(com->sc_awdl_lock);
+            return kIOReturnAborted;
+        }
+    } else if(com->sc_awdl_epoch!=operation.epoch || com->sc_awdl_stopping) {
         IOLockUnlock(com->sc_awdl_lock); return kIOReturnAborted;
     }
     com->sc_awdl_token_used[token]=now ? now : 1;
@@ -12963,6 +13051,10 @@ IOReturn MtkMwx::awdlReserve(uint8_t channel,uint32_t durationMs,AwdlRocTiming *
     if(timing) *timing=ownTiming;
     if(!rv) {
         IOLockLock(com->sc_awdl_lock);
+        if(candidate) {
+            ++com->sc_hop.stats.rocFallback;
+            com->sc_hop.preferRoc=false;
+        }
         com->sc_awdl_roc_queue_delay_us=queuedAt-now;
         if(com->sc_awdl_roc_queue_delay_us>com->sc_awdl_roc_max_queue_delay_us)
             com->sc_awdl_roc_max_queue_delay_us=com->sc_awdl_roc_queue_delay_us;
@@ -13141,6 +13233,39 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLHopCalibrated",hopReady);
     mwxController()->setProperty("MTKAWDLHopChannel",hopChannel,32);
     mwxController()->setProperty("MTKAWDLHopCenter",hopCenter,32);
+    mwxController()->setProperty("MTKAWDLHopLastRefusal",hs.lastRefusal,64);
+    mwxController()->setProperty("MTKAWDLHopRocFallback",hs.rocFallback,64);
+    mwxController()->setProperty("MTKAWDLHopDispatched",hs.dispatched,64);
+    mwxController()->setProperty("MTKAWDLHopRefusedDisabled",hs.refused[MTK_REF_DISABLED],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedUncalibrated",hs.refused[MTK_REF_UNCALIBRATED],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedOff",hs.refused[MTK_REF_OFF],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedWidth",hs.refused[MTK_REF_WIDTH],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedBlock",hs.refused[MTK_REF_BLOCK],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedNsPending",hs.refused[MTK_REF_NSPENDING],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedInfraBusy",hs.refused[MTK_REF_INFRABUSY],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedPower",hs.refused[MTK_REF_POWER],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedSystemPower",hs.refused[MTK_REF_SYSTEMPOWER],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedInterfaceDown",hs.refused[MTK_REF_INTERFACEDOWN],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedScanRequest",hs.refused[MTK_REF_SCANREQUEST],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedNextState",hs.refused[MTK_REF_NEXTSTATE],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedState",hs.refused[MTK_REF_STATE],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedStreams",hs.refused[MTK_REF_STREAMS],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedOutbound",hs.refused[MTK_REF_OUTBOUND],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedInbound",hs.refused[MTK_REF_INBOUND],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedPreviousSkip",hs.refused[MTK_REF_PREVIOUSSKIP],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedPmNegative",hs.refused[MTK_REF_PMNEGATIVE],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedQueue",hs.refused[MTK_REF_QUEUE],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedRested",hs.refused[MTK_REF_RESTED],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedSettled",hs.refused[MTK_REF_SETTLED],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedActive",hs.refused[MTK_REF_ACTIVE],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedUncertain",hs.refused[MTK_REF_UNCERTAIN],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedInvalidated",hs.refused[MTK_REF_INVALIDATED],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedHomeChanged",hs.refused[MTK_REF_HOMECHANGED],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedPmLost",hs.refused[MTK_REF_PMLOST],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedAbortPending",hs.refused[MTK_REF_ABORTPENDING],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedDraining",hs.refused[MTK_REF_DRAINING],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedJoin",hs.refused[MTK_REF_JOIN],64);
+    mwxController()->setProperty("MTKAWDLHopRefusedScan",hs.refused[MTK_REF_SCAN],64);
     mwxController()->setProperty("MTKAWDLHopOut",hs.out,64);
     mwxController()->setProperty("MTKAWDLHopBack",hs.back,64);
     mwxController()->setProperty("MTKAWDLHopFailed",hs.failed,64);
