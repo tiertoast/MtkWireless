@@ -561,6 +561,9 @@ struct mwx_softc {
         // RA80S: longest visit in ms, and when the current one was sent out.
         uint32_t visitMs;
         uint64_t outAt;
+        // RA80T: keep infrastructure output queued during a visit.
+        bool txHold;
+        uint64_t txHeldAt;
         uint32_t epoch;
         uint64_t generation, returned, sent, received;
         uint8_t outbound[76], inbound[76];
@@ -578,6 +581,7 @@ struct mwx_softc {
             uint64_t calibrationUS, calibrationMaxUS, budgetMS, recoverAttempts, recovered;
             uint64_t recoverFailed, uncertainUS, linkRestarts, offCycles, rearmed;
             uint64_t visitUS, visitMaxUS, visitFull, awayUS, awayMaxUS;
+            uint64_t txHolds, txHeldMaxUS, infraDrops;
             uint64_t refused[MTK_REF_COUNT], lastRefusal, rocFallback, dispatched;
         } stats;
     } sc_hop;
@@ -1144,6 +1148,7 @@ int	mwx_tx(struct mwx_softc *, struct mbuf *, struct ieee80211_node *,
     unsigned = MTK_JOIN_TX_NONE, uint64_t = 0);
 int	mwx_tx_full(struct mwx_softc *);
 void	mwx_tx_resume(struct mwx_softc *);
+static bool mwx_hop_tx_hold(struct mwx_softc *, struct ifnet *);
 void	mwx_rx(struct mwx_softc *, struct mbuf *, struct mbuf_list *);
 int	mwx_count_nodes(struct ieee80211com *);
 int	mwx_intr(void *);
@@ -1660,6 +1665,7 @@ mwx_stop(struct ifnet *ifp)
     if(sc->sc_hop.enabled) mwx_set_infra_ps(sc,false); // association is being destroyed
     IOLockLock(sc->sc_awdl_lock);
     sc->sc_hop.eligible=sc->sc_hop.watching=false;
+    sc->sc_hop.txHeldAt=0;
     IOLockUnlock(sc->sc_awdl_lock);
     ifq_clr_oactive(&ifp->if_snd);
 
@@ -1764,6 +1770,11 @@ mwx_start(struct ifnet *ifp)
 			sc->sc_tx_stalls++;
 			break;
 		}
+
+		/* RA80T: the radio is on AWDL's channel. Leave the frames queued
+		 * until the return; they used to be freed one by one. */
+		if (mwx_hop_tx_hold(sc, ifp))
+			break;
 
 		/* need to send management frames even if we're not RUNning */
 		m = mq_dequeue(&ic->ic_mgtq);
@@ -3111,6 +3122,10 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
     int visitMs=0;
     if(!PE_parse_boot_argn("amtk_awdl_hop_visit",&visitMs,sizeof(visitMs)) || visitMs<0) visitMs=0;
     sc->sc_hop.visitMs=mtk_wlan_hop_visit_limit(uint32_t(visitMs));
+    // RA80T: amtk_awdl_hop_hold=0 restores RA80S (home frames are dropped).
+    int txHold=1;
+    if(!PE_parse_boot_argn("amtk_awdl_hop_hold",&txHold,sizeof(txHold))) txHold=1;
+    sc->sc_hop.txHold=txHold!=0;
 	MWX_DEV_LOG(sc, "attach hardware type=%s\n",
 	    sc->sc_hwtype == MWX_HW_MT7922 ? "MT7922" : "MT7921");
 
@@ -3854,7 +3869,7 @@ mwx_txwi_get(struct mwx_softc *sc, struct ieee80211_node *ni)
         bool drop=h.uncertain || (h.active && (!awdl || !h.txChannel ||
             ni->ni_chan!=&sc->sc_ic.ic_channels[h.txChannel] || h.cancel ||
             !sc->sc_awdl_roc.canTransmit(h.txChannel,mwx_awdl_now())));
-        if(drop) ++h.stats.drops;
+        if(drop) { ++h.stats.drops; if(!awdl) ++h.stats.infraDrops; }
         IOLockUnlock(sc->sc_awdl_lock);
         if(drop) { IOLockUnlock(mwx_txq_lock); return NULL; }
     }
@@ -4381,13 +4396,55 @@ mwx_tx_full(struct mwx_softc *sc)
 	    mwx_dma_free_slots(&sc->sc_txq) < 1;
 }
 
+// RA80T. A direct visit owns the radio from dispatch to the confirmed return.
+// An uncertain channel keeps its previous rule: mwx_txwi_get refuses.
+static bool mwx_hop_tx_held(struct mwx_softc *sc)
+{
+    if(!sc->sc_hop.enabled || !sc->sc_hop.txHold) return false;
+    IOLockLock(sc->sc_awdl_lock);
+    const bool held=sc->sc_hop.active && !sc->sc_hop.uncertain;
+    IOLockUnlock(sc->sc_awdl_lock);
+    return held;
+}
+
+// Stop pulling infrastructure output. oactive leaves the packets in the
+// interface queue, where the stack applies its normal backpressure. Publish
+// oactive before the second look: a visit that ends in between either is seen
+// here or finds oactive set and resumes.
+static bool mwx_hop_tx_hold(struct mwx_softc *sc, struct ifnet *ifp)
+{
+    if(!mwx_hop_tx_held(sc)) return false;
+    IOLockLock(sc->sc_awdl_lock);
+    if(!sc->sc_hop.txHeldAt) {
+        sc->sc_hop.txHeldAt=mwx_awdl_now();
+        ++sc->sc_hop.stats.txHolds;
+    }
+    IOLockUnlock(sc->sc_awdl_lock);
+    ifq_set_oactive(&ifp->if_snd);
+    if(mwx_hop_tx_held(sc)) return true;
+    IOLockLock(sc->sc_awdl_lock);
+    sc->sc_hop.txHeldAt=0;
+    IOLockUnlock(sc->sc_awdl_lock);
+    ifq_clr_oactive(&ifp->if_snd);
+    return false;
+}
+
 void
 mwx_tx_resume(struct mwx_softc *sc)
 {
 	struct ifnet *ifp = &sc->sc_ic.ic_if;
 
-	if (!ifq_is_oactive(&ifp->if_snd) || mwx_tx_full(sc))
+	if (!ifq_is_oactive(&ifp->if_snd) || mwx_tx_full(sc) || mwx_hop_tx_held(sc))
 		return;
+    if(sc->sc_hop.enabled) {
+        IOLockLock(sc->sc_awdl_lock);
+        auto &h=sc->sc_hop;
+        const uint64_t now=mwx_awdl_now();
+        if(h.txHeldAt && now>h.txHeldAt && now-h.txHeldAt>h.stats.txHeldMaxUS)
+            h.stats.txHeldMaxUS=now-h.txHeldAt;
+        h.txHeldAt=0;
+        IOLockUnlock(sc->sc_awdl_lock);
+    }
 	ifq_clr_oactive(&ifp->if_snd);
 	(*ifp->if_start)(ifp);
 #ifdef __PRIVATE_SPI__
@@ -7270,6 +7327,8 @@ mwx_dma_timeo(void *arg)
 	if (sc->sc_txq.mq_cons != sc->sc_txq.mq_prod ||
 	    sc->sc_txmcuq.mq_cons != sc->sc_txmcuq.mq_prod)
 		mwx_dma_tx_done(sc);
+	else
+		mwx_tx_resume(sc);	/* RA80T: never leave output stopped */
 
 	timeout_add_sec(&sc->sc_dma_to, 2);
 }
@@ -12084,7 +12143,11 @@ static void mwx_home_watch(void *arg)
     IOLockLock(sc->sc_awdl_lock);
     auto &h=sc->sc_hop;
     if(h.watchGeneration!=h.generation) h.watching=false;
-    if(!h.watching) { IOLockUnlock(sc->sc_awdl_lock); return; }
+    if(!h.watching) {
+        IOLockUnlock(sc->sc_awdl_lock);
+        mwx_tx_resume(sc);
+        return;
+    }
     const bool active=h.active, uncertain=h.uncertain;
     const uint64_t generation=h.generation;
     const bool expired=h.wakeDeadline && mwx_awdl_now()>=h.wakeDeadline;
@@ -12103,6 +12166,8 @@ static void mwx_home_watch(void *arg)
         (h.uncertain && !h.eligible))) h.watching=false;
     const bool again=h.watching;
     IOLockUnlock(sc->sc_awdl_lock);
+    // RA80T: after PM=0, release the output held during the visit.
+    mwx_tx_resume(sc);
     if(again) timeout_add_msec(&sc->sc_hop_to,10);
 }
 
@@ -13512,6 +13577,10 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKAWDLHopRx",hs.rx,64);
     mwxController()->setProperty("MTKAWDLHopRx80",hs.rx80,64);
     mwxController()->setProperty("MTKAWDLHopDrops",hs.drops,64);
+    mwxController()->setProperty("MTKAWDLHopInfraDrops",hs.infraDrops,64);
+    mwxController()->setProperty("MTKAWDLHopTxHold",com->sc_hop.txHold);
+    mwxController()->setProperty("MTKAWDLHopTxHolds",hs.txHolds,64);
+    mwxController()->setProperty("MTKAWDLHopTxHeldMaxUS",hs.txHeldMaxUS,64);
     mwxController()->setProperty("MTKAWDLHopSkipped",hs.skipped,64);
     mwxController()->setProperty("MTKAWDLHopCanceled",hs.canceled,64);
     mwxController()->setProperty("MTKAWDLHopPmFailed",hs.pmFailed,64);

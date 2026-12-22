@@ -79,6 +79,13 @@ if 'NULL,seq)' not in body('mwx_hop_send') or 'sc_mcu_seq>=MTK_HOP_RECOVER' not 
     errors.append('lost sequence isolation')
 if 'rxd_seq>=MTK_HOP_RECOVER' not in body('mwx_mcu_rx_event') or 'MTK_HOP_RECOVER' not in body('mwx_hop_worker'):
     errors.append('missing recovery isolation')
+for fn in ['mwx_hop_tx_held','mwx_hop_tx_hold']:
+    check(fn)
+start=body('mwx_start')
+if not 0 <= start.find('mwx_hop_tx_hold(') < start.find('mq_dequeue(') < start.find('ifq_dequeue('):
+    errors.append('home output dequeued before the visit check')
+if body('mwx_home_watch').count('mwx_tx_resume(sc)')!=2 or 'mwx_tx_resume(sc)' not in body('mwx_dma_timeo'):
+    errors.append('missing resume after a visit')
 if errors:
     raise SystemExit('\n'.join(errors))
 print("RA80P recovery, admission, lock and wait checks PASS")

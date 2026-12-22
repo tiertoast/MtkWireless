@@ -75,7 +75,9 @@ bool mwx_awdl_channel_allowed(mwx_softc*,uint8_t c) { return c!=excluded; }
 uint8_t mwx_awdl_center80(mwx_softc*,uint8_t) { return 42; }
 bool mwx_awdl_infra_tuning(mwx_softc*,uint8_t,uint8_t&,uint8_t&) { return false; }
 MtkMwx *gMwxHal;
-int wakes, restarts, mode;
+int wakes, restarts, mode, resumes;
+// RA80T: the watch releases home output only outside its locks.
+void mwx_tx_resume(mwx_softc *) { assert(!held); ++resumes; }
 int timeout_add_msec(int*,int) { assert(!held); return 1; }
 void mwx_reset(mwx_softc *s) { assert(!held && s->sc_hop.uncertain); ++restarts; }
 int task_del(int,task*) { return 0; }
@@ -119,7 +121,7 @@ static bool mwx_awdl_current(mwx_softc *,uint32_t);
 @HAL@
 @BASELINE@
 void setup(mwx_softc &s,bool transfer) {
-    s={}; wakes=restarts=0; memset(due,0,sizeof(due));
+    s={}; wakes=restarts=resumes=0; memset(due,0,sizeof(due));
     stamp=200000;
     queued=sent=pm=excluded=failSend=0; queueOK=true;
     auto &ic=s.sc_ic;
@@ -251,7 +253,7 @@ int main() {
             s.ps=false;
             mwx_home_confirm_locked(&s,stamp);
         } else {
-            assert(!restarts && wakes==1 && !s.ps && !h.uncertain && h.stats.back==1);
+            assert(!restarts && wakes==1 && !s.ps && !h.uncertain && h.stats.back==1 && resumes);
         }
         assert(!h.uncertain && !s.ps);
         m.awdlInfraSleep(44); stamp+=2000;
