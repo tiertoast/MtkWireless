@@ -193,12 +193,16 @@ pub struct Clock {
 /// stay below ~495 ms, or a visit can reach the next run across idle slots.
 pub const VISIT_MAX_MS: u32 = 450;
 
+/// RA80U. On hardware (RA80T, 2026-12-22, AP on 100) 450 ms was slower than
+/// 300 ms: 4.6 / 6.1 / 9.1 against 17.6 / 15.9 MB/s. Cause unknown.
+pub const VISIT_DEFAULT_MS: u32 = 300;
+
 /// Boot-arg value to limit. Out of range means the default.
 pub fn visit_limit(ms: u32) -> u32 {
     if (100..=VISIT_MAX_MS).contains(&ms) {
         ms
     } else {
-        VISIT_MAX_MS
+        VISIT_DEFAULT_MS
     }
 }
 
@@ -612,7 +616,7 @@ mod visit_tests {
     #[test]
     fn limits() {
         for ms in [0, 1, 99, 451, 1100, u32::MAX] {
-            assert_eq!(visit_limit(ms), 450);
+            assert_eq!(visit_limit(ms), 300);
         }
         for ms in [100, 300, 449, 450] {
             assert_eq!(visit_limit(ms), ms);

@@ -29,6 +29,7 @@ functions = ''.join(function(hal, s) for s in (
     'int\nmt7921_mcu_hw_scan_cancel(',
     'void\nmt7921_mcu_scan_event(',
     'void\nmwx_scan_chunk_timeo(',
+    'static bool\nmwx_scan_in_gap(',
     'void\nmwx_scan_chunk_task(',
 ))
 
@@ -125,7 +126,13 @@ struct mwx_softc {
         sc_scan_chunk_armed_gen=0;
     bool sc_scan_chunk_bgscan=false, sc_scan_chunk_resume=false;
     uint64_t sc_scan_chunked=0, sc_scan_chunks=0, sc_scan_chunk_abandoned=0;
+    uint32_t sc_scan_chunk_wait=0; uint64_t sc_scan_chunk_waits=0;
+    // RA80N+: the scan start checks the direct visit under its lock.
+struct {bool enabled=false,active=false,uncertain=false,cancel=false;uint8_t txChannel=0;} sc_hop;
+    int sc_awdl_lock=0; struct {void cancel(){}} sc_awdl_roc;
 };
+void IOLockLock(int&l){assert(!l);l=1;}
+void IOLockUnlock(int&l){assert(l);l=0;}
 unsigned aborts=0;
 struct MwxAwdlInfraOperation { explicit MwxAwdlInfraOperation(mwx_softc*){} };
 int mwx_awdl_abort(mwx_softc*){++aborts;return 0;}
@@ -268,6 +275,27 @@ int main(){
     assert(sent.size()==2 && (sc.sc_flags & MWX_FLAG_BGSCAN) && sc.sc_scan_to==12000);
     done(sc); sc.sc_ic.ic_flags=0; gap(sc);
     assert(sent.size()==2 && !sc.sc_scan_chunk_next);
+    // RA80U: the gap between two chunks is open to direct visits, a scan
+    // on the air or finished is not.
+    reset(sc); sc.sc_hop.enabled=true; sc.sc_ic.ic_flags=IEEE80211_F_BGSCAN;
+    assert(!mwx_scan_in_gap(&sc));
+    assert(mt7921_mcu_hw_scan(&sc,1)==0); sc.sc_flags|=MWX_FLAG_BGSCAN;
+    assert(sc.sc_scan_chunk_next && !mwx_scan_in_gap(&sc));
+    done(sc); assert(mwx_scan_in_gap(&sc));
+    // A visit admitted in the gap finishes first, untouched.
+    sc.sc_hop.active=true;
+    for(int i=0;i<5;++i){ gap(sc); assert(sent.size()==1 && sc.sc_scan_chunk_to==20 && mwx_scan_in_gap(&sc)); }
+    assert(!sc.sc_hop.cancel && sc.sc_scan_chunk_waits==5 && !sc.sc_scan_task.queued);
+    sc.sc_hop.active=false; gap(sc);
+    assert(sent.size()==2 && !mwx_scan_in_gap(&sc) && channels(sent[1])[0]==channels(sent[0]).back()+1);
+    // The wait is bounded: then the visit is cancelled and the scan ends.
+    done(sc); assert(!sc.sc_scan_chunk_wait);
+    sc.sc_hop.active=true;
+    for(int i=0;i<40;++i) gap(sc);
+    assert(sent.size()==2 && !sc.sc_hop.cancel && sc.sc_scan_chunk_wait==40);
+    gap(sc);
+    assert(sent.size()==2 && sc.sc_hop.cancel && !sc.sc_scan_chunk_next && sc.sc_scan_task.queued==1 && !mwx_scan_in_gap(&sc));
+    sc.sc_hop.active=sc.sc_hop.cancel=sc.sc_hop.enabled=false; sc.sc_flags=0;
     // Unrequested associated scans are still suspended for AWDL.
     sc.sc_ic.ic_wcl_scan_requested=false;
     assert(mt7921_mcu_hw_scan(&sc,1)==0 && sc.sc_awdl_scan_suspended);

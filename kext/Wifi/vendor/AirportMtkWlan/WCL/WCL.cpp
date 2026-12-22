@@ -372,18 +372,21 @@ IOReturn AirportMtkSkywalkInterface::beginWCLScan(apple80211ScanRequest *request
 // the one radio for seconds; an AirDrop to the iPhone then stalls (1.0.14,
 // ROCScanBlocked +70 in 2 s of transfer). Refuse it as busy while AWDL data
 // moved within the last 5 s (live-peer TX enqueue, TX completion or accepted RX),
-// but let one through every 30 s so airportd's roam/location view does not go
-// stale; that one runs in chunks (mt7921_mcu_hw_scan, amtk_scan_chunk). Joins
+// but let one through every 2 min so airportd's roam/location view does not go
+// stale (30 s until RA80T: 1 GB takes 35-100 s off the AP's channel, and each
+// scan meant firmware ROCs and a slower stretch, 2026-12-22 20:48); that one runs in chunks (mt7921_mcu_hw_scan, amtk_scan_chunk). Joins
 // and unassociated scans are never deferred (that failed every join with -3905).
-// Boot-arg amtk_awdl_scan_defer=0 turns it off.
+// Boot-arg amtk_awdl_scan_defer=0 turns it off, 10-600 sets the limit in s.
 bool AirportMtkSkywalkInterface::deferScanForAWDL(ieee80211com *ic)
 {
-    static int enabled = -1;
-    if (enabled < 0) {
+    static int64_t limitUS = -1;
+    if (limitUS < 0) {
         uint32_t value = 1;
-        enabled = PE_parse_boot_argn("amtk_awdl_scan_defer", &value, sizeof(value)) ? value != 0 : 1;
+        if (!PE_parse_boot_argn("amtk_awdl_scan_defer", &value, sizeof(value)))
+            value = 1;
+        limitUS = !value ? 0 : (value >= 10 && value <= 600 ? value : 120) * 1000000ll;
     }
-    if (!enabled || ic->ic_state != IEEE80211_S_RUN || joinPending || roamPending ||
+    if (!limitUS || ic->ic_state != IEEE80211_S_RUN || joinPending || roamPending ||
         ic->ic_wcl_join_requested) {
         ic->ic_awdl_scan_defer_since = 0;
         return false;
@@ -396,7 +399,7 @@ bool AirportMtkSkywalkInterface::deferScanForAWDL(ieee80211com *ic)
     }
     if (!ic->ic_awdl_scan_defer_since)
         ic->ic_awdl_scan_defer_since = now;
-    if (now - ic->ic_awdl_scan_defer_since >= 30000000ull) {
+    if (now - ic->ic_awdl_scan_defer_since >= uint64_t(limitUS)) {
         ic->ic_awdl_scan_defer_since = 0;
         return false;
     }

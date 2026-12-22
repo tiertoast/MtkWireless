@@ -197,7 +197,9 @@ we can copy (ours is ROC per window), but three of its findings apply:
   `mwx_scan_chunk_task`); a refused chunk ends the scan with what earlier
   chunks found. `deferScanForAWDL` holds associated WCL scans for 5 s after
   AWDL data activity (RX, TXS, or live-peer unicast enqueue); the one it lets
-  through every 30 s is chunked. ioreg `MTKScanChunked`, `MTKScanChunks`,
+  through every 2 min (RA80U; `amtk_awdl_scan_defer=<s>`, 30 s before) is
+  chunked. A direct hop may use the gap between two chunks, and the next chunk
+  waits for that visit (`MTKScanChunkWaits`). ioreg `MTKScanChunked`, `MTKScanChunks`,
   `MTKScanChunkAbandoned`, `MTKScanChunkSize`. Test:
   `scripts/test-wifi-scan-chunk.py`.
 

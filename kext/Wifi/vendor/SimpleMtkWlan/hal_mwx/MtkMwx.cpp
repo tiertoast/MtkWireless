@@ -807,6 +807,8 @@ struct mwx_softc {
 	uint32_t		sc_scan_chunk_next;	/* ic_channels index to resume at, 0 = done */
 	uint32_t		sc_scan_chunk_gen;	/* bumped by every fresh scan */
 	uint32_t		sc_scan_chunk_armed_gen;
+	uint32_t		sc_scan_chunk_wait;	/* RA80U: retries behind a direct visit */
+	uint64_t		sc_scan_chunk_waits;
 	bool			sc_scan_chunk_bgscan;
 	bool			sc_scan_chunk_resume;
 	uint64_t		sc_scan_chunked;	/* scans split into chunks */
@@ -3118,7 +3120,7 @@ mwx_attach(struct device *parent, struct device *self, void *aux)
     sc->sc_hop.outReason=uint8_t(outReason);
     sc->sc_hop.backReason=uint8_t(backReason);
     // RA80S: amtk_awdl_hop_visit = longest direct visit, 100-450 ms.
-    // Default 450; 300 restores RA80R.
+    // RA80U: default 300; 450 restores RA80S/T.
     int visitMs=0;
     if(!PE_parse_boot_argn("amtk_awdl_hop_visit",&visitMs,sizeof(visitMs)) || visitMs<0) visitMs=0;
     sc->sc_hop.visitMs=mtk_wlan_hop_visit_limit(uint32_t(visitMs));
@@ -7495,6 +7497,7 @@ mt7921_mcu_scan_event(struct mwx_softc *sc, struct mbuf *m)
 	if (sc->sc_scan_chunk_next) {
 		/* MtkWireless: hand the radio to AWDL, then scan the next chunk. */
 		sc->sc_scan_chunk_armed_gen = sc->sc_scan_chunk_gen;
+		sc->sc_scan_chunk_wait = 0;
 		timeout_add_msec(&sc->sc_scan_chunk_to, mwx_scan_chunk_gap_ms());
 		return;
 	}
@@ -7508,6 +7511,21 @@ mwx_scan_chunk_timeo(void *arg)
 
 	if (sc->sc_scan_chunk_next && !sc->sc_detaching)
 		task_add(sc->sc_nswq, &sc->sc_scan_chunk_task);
+}
+
+/*
+ * RA80U: between two chunks no firmware scan runs and the radio belongs to
+ * AWDL, so a direct visit is as safe as the firmware ROC used so far. The
+ * next chunk starts on sc_nswq, the queue of the visit worker: it sets
+ * MWX_FLAG_SCANNING before the worker can run again, and the worker rechecks
+ * that flag before it leaves.
+ */
+static bool
+mwx_scan_in_gap(const struct mwx_softc *sc)
+{
+	return sc->sc_scan_chunk_next != 0 &&
+	    sc->sc_scan_chunk_armed_gen == sc->sc_scan_chunk_gen &&
+	    !(sc->sc_flags & (MWX_FLAG_SCANNING | MWX_FLAG_BGSCAN));
 }
 
 /*
@@ -7541,6 +7559,23 @@ mwx_scan_chunk_task(void *arg)
 		sc->sc_scan_chunk_abandoned++;
 		splx(s);
 		return;
+	}
+	/*
+	 * RA80U: a visit admitted in the gap runs first. Starting the chunk
+	 * now would cancel it and end the scan with partial results. A visit
+	 * lasts under 500 ms; give up waiting after 800 ms.
+	 */
+	if (sc->sc_hop.enabled && sc->sc_scan_chunk_wait < 40) {
+		IOLockLock(sc->sc_awdl_lock);
+		const bool visiting = sc->sc_hop.active;
+		IOLockUnlock(sc->sc_awdl_lock);
+		if (visiting) {
+			sc->sc_scan_chunk_wait++;
+			sc->sc_scan_chunk_waits++;
+			timeout_add_msec(&sc->sc_scan_chunk_to, 20);
+			splx(s);
+			return;
+		}
 	}
 	sc->sc_scan_chunk_resume = true;
 	int rv = mt7921_mcu_hw_scan(sc, bg);
@@ -11692,7 +11727,8 @@ static mtk_wlan_hop_refusals mwx_hop_inputs_locked(mwx_softc *sc)
     r.power=sc->sc_power_req!=sc->sc_power_done;
     r.system_power=sc->sc_syspm_req!=sc->sc_syspm_done;
     r.interface_down=(sc->sc_ic.ic_if.if_flags & (IFF_RUNNING|IFF_UP))!=(IFF_RUNNING|IFF_UP);
-    r.scan_request=sc->sc_ic.ic_wcl_scan_requested;
+    // RA80U: not in the gap between two chunks, when no firmware scan runs.
+    r.scan_request=sc->sc_ic.ic_wcl_scan_requested && !mwx_scan_in_gap(sc);
     r.next_state=sc->sc_ns_state!=IEEE80211_S_RUN;
     r.state=sc->sc_ic.ic_state!=IEEE80211_S_RUN;
     return r;
@@ -13756,6 +13792,7 @@ void MtkMwx::awdlPublishDiagnostics()
     mwxController()->setProperty("MTKScanChunks",com->sc_scan_chunks,64);
     mwxController()->setProperty("MTKScanChunkAbandoned",com->sc_scan_chunk_abandoned,64);
     mwxController()->setProperty("MTKScanChunkSize",com->sc_scan_chunk_size,32);
+    mwxController()->setProperty("MTKScanChunkWaits",com->sc_scan_chunk_waits,64);
     mwxController()->setProperty("MTKAWDLScanDeferred",com->sc_ic.ic_awdl_scan_deferred,64);
     mwxController()->setProperty("MTKAWDLROCJoinBlocked",com->sc_awdl_roc_join_blocked,64);
     {

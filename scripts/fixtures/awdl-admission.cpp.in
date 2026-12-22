@@ -60,6 +60,7 @@ struct mwx_softc {
     struct { bool band2g,wide; } sc_awdl_tx_status;
     struct { uint8_t idx=2; struct { struct { int *ni_chan; } ni; } vif_mn; } sc_awdl_vif;
     int sc_hop_to;
+    uint32_t sc_scan_chunk_next=0,sc_scan_chunk_gen=0,sc_scan_chunk_armed_gen=0;
     @FIELDS@
 };
 int held, mwx_txq_lock=1, queued, sent, pm, excluded, failSend;
@@ -283,12 +284,12 @@ int main() {
         puts("RA80R cooldown and rearm PASS");
     }
     // RA80S: a direct visit lasts up to its own limit; a firmware ROC keeps
-    // 300 ms, and amtk_awdl_hop_visit=300 restores RA80R.
+    // 300 ms. RA80U: 300 is the default, 450 restores RA80S/T.
     mode=0;
-    for(uint32_t arg : {0u,300u,451u}) {
+    for(uint32_t arg : {0u,450u,451u}) {
         setup(s,true);
         h.visitMs=mtk_wlan_hop_visit_limit(arg);
-        const uint32_t limit=arg==300 ? 300 : 450;
+        const uint32_t limit=arg==450 ? 450 : 300;
         for(uint32_t asked : {200u,715u}) {
             h.returned=0; s.sc_awdl_scc_roc_left_at=0; queued=0;
             s.ps=false; m.awdlInfraSleep(44); stamp+=2000;
@@ -309,6 +310,28 @@ int main() {
         assert(wire[20]==(300&255) && wire[21]==(300>>8));
     }
     puts("RA80S visit limit, counters and unchanged ROC limit PASS");
+    // RA80U: a requested scan waiting between two chunks lets the visit go.
+    // Any other pending scan still takes the ROC, and a chunk that starts
+    // after admission stops the visit before it leaves the home channel.
+    for(int gap=0;gap<4;++gap) {
+        setup(s,true);
+        ic.ic_wcl_scan_requested=true;
+        s.sc_scan_chunk_next=gap ? 36 : 0;
+        s.sc_scan_chunk_gen=7; s.sc_scan_chunk_armed_gen=gap==1 ? 6 : 7;
+        m.awdlInfraSleep(44); stamp+=2000;
+        assert(m.awdlReserve(44,300,&t)==0);
+        if(gap<2) {
+            assert(sent==1 && !queued && h.stats.lastRefusal==MTK_REF_SCANREQUEST);
+            continue;
+        }
+        assert(queued==1 && !sent && h.active);
+        h.pm=1;
+        if(gap==3) s.sc_flags=MWX_FLAG_SCANNING;
+        mwx_hop_worker(&s);
+        assert(!h.active && h.stats.out==(gap==2) && h.stats.back==(gap==2) && h.stats.skipped==(gap==3));
+        s.sc_flags=0;
+    }
+    puts("RA80U direct visits between scan chunks PASS");
     // The worker has retired after complete loss. A late OUT is not
     // evidence of home. A single valid late return wins before escalation.
     for(int seq : {12,14,15}) {

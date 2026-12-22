@@ -102,7 +102,7 @@ bool mtk_wlan_hop_stale(uint64_t, uint64_t);
 bool mtk_wlan_hop_settled(uint64_t, uint64_t);
 bool mtk_wlan_hop_rested(uint64_t, uint64_t);
 bool mtk_wlan_hop_reason_ok(uint8_t);
-// RA80S: longest direct visit in ms (100-450, otherwise 450).
+// Longest direct visit in ms (100-450, otherwise 300 since RA80U).
 uint32_t mtk_wlan_hop_visit_limit(uint32_t);
 bool mtk_wlan_hop_rearm(uint64_t, uint64_t, uint32_t);
 // RA80Q: last argument = firmware switch reason (0 normal, 4 MCC, 9 bypass DPD).

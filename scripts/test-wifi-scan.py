@@ -124,7 +124,12 @@ struct mwx_softc {
     unsigned sc_awdl_scan_preempted=0;
     int sc_scan_chunk_to=0; unsigned sc_scan_chunk_size=0,sc_scan_chunk_next=0,sc_scan_chunk_gen=0;
     bool sc_scan_chunk_resume=false;
+    // RA80N+: the scan start checks the direct visit under its lock.
+struct {bool enabled=false,active=false,uncertain=false,cancel=false;uint8_t txChannel=0;} sc_hop;
+    int sc_awdl_lock=0; struct {void cancel(){}} sc_awdl_roc;
 };
+void IOLockLock(int&l){assert(!l);l=1;}
+void IOLockUnlock(int&l){assert(l);l=0;}
 // The operation's admission/lifetime is modeled here; its real implementation
 // is exercised separately by test-awdl-sync-recovery.py.
 unsigned aborts=0, admissionOwners=0;
@@ -207,13 +212,23 @@ int main(){
     assert(mt7921_mcu_hw_scan(&sc,1)==99 && aborts==2);
     sc.sc_ic.ic_state=IEEE80211_S_SCAN;sc.sc_ic.ic_wcl_join_requested=false;
     assert(mt7921_mcu_hw_scan(&sc,0)==99 && aborts==3);
-    // Associated WCL scans defer for 5 s after AWDL data activity, capped at 30 s.
+    // Associated WCL scans defer for 5 s after AWDL data activity, capped at 2 min (RA80U).
     d.scanPending=false;d.joinPending=false;d.roamPending=false;
     ic.ic_state=IEEE80211_S_RUN;ic.ic_flags=0;ic.ic_wcl_join_requested=false;
     ic.ic_awdl_data_at=testNowUS-4500000;
     assert(d.beginWCLScan(&request)==kIOReturnBusy && ic.ic_awdl_scan_deferred==1);
     testNowUS+=30000000;ic.ic_awdl_data_at=testNowUS-1000000;
-    assert(d.beginWCLScan(&request)==kIOReturnSuccess && ic.ic_awdl_scan_deferred==1);
+    assert(d.beginWCLScan(&request)==kIOReturnBusy && ic.ic_awdl_scan_deferred==2);
+    testNowUS+=89999999;ic.ic_awdl_data_at=testNowUS-1000000;
+    assert(d.beginWCLScan(&request)==kIOReturnBusy && ic.ic_awdl_scan_deferred==3);
+    ++testNowUS;
+    assert(d.beginWCLScan(&request)==kIOReturnSuccess && ic.ic_awdl_scan_deferred==3);
+    // The next one waits again. A join is never deferred.
+    d.scanPending=false;ic.ic_flags=0;
+    assert(d.beginWCLScan(&request)==kIOReturnBusy && ic.ic_awdl_scan_deferred==4);
+    ic.ic_wcl_join_requested=true;
+    assert(!d.deferScanForAWDL(&ic) && !ic.ic_awdl_scan_defer_since);
+    ic.ic_wcl_join_requested=false;
     d.scanPending=false;ic.ic_flags=0;ic.ic_awdl_data_at=testNowUS-5000001;
     assert(d.beginWCLScan(&request)==kIOReturnSuccess);
     puts("PASS: idle scan release, explicit scan restart/completion, stale completion, join priority, AWDL scan admission/deferral");

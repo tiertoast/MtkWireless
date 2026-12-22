@@ -133,6 +133,7 @@ timing=hpp[hpp.index('struct AwdlRocTiming {'):hpp.index('    bool awdlRocTiming
 start,end='IOReturn MtkMwx::awdlReserve(', 'bool MtkMwx::awdlCanTransmit('
 hal='\n'.join([
     extract('class MwxAwdlCall {','static const uint32_t mwx_awdl_filter_mask'),
+    extract('static bool\nmwx_scan_in_gap(','/*\n * Next chunk of a scan split for AWDL.'),
     extract('static uint8_t mwx_awdl_infra_channel(mwx_softc *sc)\n{','// Callers hold the controller gate and AWDL lock.'),
     extract('static const uint32_t mwxAwdlOffChannelMaxMs =',';',)+';',
     extract('static uint8_t mwx_awdl_vht80_bit(uint8_t channel)\n{','static int mwx_hop_send('),
