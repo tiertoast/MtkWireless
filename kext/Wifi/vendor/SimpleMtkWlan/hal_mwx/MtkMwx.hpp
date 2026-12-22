@@ -118,6 +118,7 @@ public:
     // in either direction (deferScanForAWDL); TX is noted from TXS.
     void awdlNoteDataRx();
     void awdlNotePeer();
+    uint16_t awdlRxGapCause(uint16_t seq,uint8_t tid,uint64_t opened,uint32_t *sinceVisitUS);
     uint8_t awdlVht80Channels(const uint8_t *peer, uint8_t peerChannels);
     IOReturn awdlTransmit(mbuf_t frame, uint8_t channel);
     // Queue API: leave *frame owned by the caller on a transient failure;

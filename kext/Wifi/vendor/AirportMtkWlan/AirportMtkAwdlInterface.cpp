@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "AirportMtkWlan.hpp"
+#include "mtk_wlan.h"
 #include "AirportMtkAwdlInterface.hpp"
 #ifdef MTK_NATIVE_AWDL
 #include <IOKit/IOCommandGate.h>
@@ -2225,6 +2226,8 @@ void AirportMtkAwdlInterface::publishScheduler(uint64_t now)
     setProperty("MTKAWDLRxReorderResync",rxReorderResync,64);
     setProperty("MTKAWDLRxReorderAllocFailed",rxReorderAllocFailed,64);
     setProperty("MTKAWDLRxReorderMaxHeldUS",rxReorderMaxHeldUS,64);
+    setProperty("MTKAWDLRxGapCount",rxGapCount,64);
+    setProperty("MTKAWDLRxGaps",rxGaps,sizeof(rxGaps));
     setProperty("MTKAWDLADDBAQueued",addbaQueued,64);
     setProperty("MTKAWDLADDBAAccepted",addbaAccepted,64);
     setProperty("MTKAWDLADDBASubmitted",addbaSubmitted,64);
@@ -3507,6 +3510,7 @@ void AirportMtkAwdlInterface::rxReorderRelease(RxReorder &r,uint64_t now)
         if(!s.first) break;
         RxReorderFrame *chain=s.first;
         uint64_t held=now>s.received ? now-s.received : 0;
+        r.headAt=s.received;
         bzero(&s,sizeof(s)); --r.stored; r.head=(r.head+1)&0xfff;
         if(held>rxReorderMaxHeldUS) rxReorderMaxHeldUS=held;
         while(chain) {
@@ -3522,6 +3526,30 @@ void AirportMtkAwdlInterface::rxReorderRelease(RxReorder &r,uint64_t now)
     }
 }
 
+// RA80V, observation only: record a gap before the head moves past it.
+void AirportMtkAwdlInterface::rxReorderNoteGap(const RxReorder &r,unsigned count,uint8_t kind,uint64_t now)
+{
+    const RxReorderSlot &next=r.slots[(r.head+count)&63];
+    RxGap g={};
+    g.openedAt=next.first ? next.received : now;
+    g.sincePreviousUS=r.headAt && g.openedAt>r.headAt ? static_cast<uint32_t>(g.openedAt-r.headAt) : 0;
+    g.waitedUS=now>g.openedAt ? static_cast<uint32_t>(now-g.openedAt) : 0;
+    g.seq=r.head; g.count=static_cast<uint16_t>(count); g.innerMissing=0xffff;
+    g.kind=kind; g.tid=r.tid; g.sinceVisitUS=0xffffffffu;
+    if(next.first) {
+        g.channel=next.first->channel;
+        const int peer=dataPeers.find(r.peer,now);
+        if(peer>=0 && dataPeers.entries[peer].windows[r.tid].active)
+            g.innerMissing=mtk_wlan_rx_gap_inner(dataPeers.entries[peer].windows[r.tid].sequence,
+                reinterpret_cast<const uint8_t *>(next.first+1),next.first->length);
+    }
+    if(hal) {
+        const uint16_t cause=hal->awdlRxGapCause(r.head,r.tid,g.openedAt,&g.sinceVisitUS);
+        g.cause=static_cast<uint8_t>(cause); g.reason=static_cast<uint8_t>(cause>>8);
+    }
+    rxGaps[rxGapCount++%32]=g;
+}
+
 // Deliver everything held, in sequence order, skipping the gaps.
 void AirportMtkAwdlInterface::rxReorderDrain(RxReorder &r,uint64_t now)
 {
@@ -3530,6 +3558,7 @@ void AirportMtkAwdlInterface::rxReorderDrain(RxReorder &r,uint64_t now)
         unsigned k=0;
         while(k<64 && !r.slots[(r.head+k)&63].first) ++k;
         if(k>=64) break;
+        if(k) rxReorderNoteGap(r,k,2,now);
         rxReorderHolesSkipped+=k;
         r.head=(r.head+k)&0xfff;
         rxReorderRelease(r,now);
@@ -3548,6 +3577,7 @@ void AirportMtkAwdlInterface::rxReorderFlush(uint64_t now)
             if(k) {
                 if(now<r.slots[(r.head+k)&63].received+timeout) break;
                 // The peer gave up on (or never sent) the missing MPDUs.
+                rxReorderNoteGap(r,k,0,now);
                 rxReorderHolesSkipped+=k; ++rxReorderTimedOut;
                 r.head=(r.head+k)&0xfff;
             }
@@ -3642,7 +3672,13 @@ bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t c
             uint16_t left=(target-r->head)&0xfff;
             if(!left || left>=2048) break;
             if(r->slots[r->head&63].first) rxReorderRelease(*r,now);
-            else { ++rxReorderWindowSkipped; r->head=(r->head+1)&0xfff; }
+            else {
+                // RA80V: the whole gap at once, so that it is noted once.
+                unsigned k=1;
+                while(k<left && k<64 && !r->slots[(r->head+k)&63].first) ++k;
+                rxReorderNoteGap(*r,k,1,now);
+                rxReorderWindowSkipped+=k; r->head=(r->head+k)&0xfff;
+            }
         }
         if(!r->active) return false;
         ahead=(seq-r->head)&0xfff;
@@ -3651,7 +3687,7 @@ bool AirportMtkAwdlInterface::rxReorderInput(const uint8_t *f,size_t n,uint8_t c
     RxReorderSlot &s=r->slots[seq&63];
     if(!ahead && !s.first) {
         ++rxReorderInOrder;
-        r->head=(seq+1)&0xfff;
+        r->head=(seq+1)&0xfff; r->headAt=now;
         // Nothing waits on it: fast path. Otherwise it goes out now and the
         // run it completes after its remaining subframes.
         if(r->stored) r->releasePending=true;

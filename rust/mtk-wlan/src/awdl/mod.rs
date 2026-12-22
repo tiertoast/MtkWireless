@@ -12,6 +12,7 @@ pub mod advertisers;
 pub mod forward;
 pub mod hop;
 pub mod protocol;
+pub mod rxgap;
 pub mod timeline;
 
 pub(crate) mod bytes {

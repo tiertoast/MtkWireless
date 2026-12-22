@@ -173,6 +173,32 @@ pub fn parse(frame: &[u8], num_streams: u8, antenna_mask: u32) -> Result<RxInfo,
     })
 }
 
+/// RA80V: where the 802.11 header starts, also in a frame `parse` refuses.
+pub fn header_offset(frame: &[u8]) -> Option<usize> {
+    let rxd1 = le32_at(frame, 4).ok()?;
+    let rxd2 = le32_at(frame, 8).ok()?;
+    if rxd2 & RXD2_HDR_TRANS != 0 {
+        return None;
+    }
+    let mut dwords = 6;
+    for (group, size) in [
+        (RXD1_GROUP_4, 4),
+        (RXD1_GROUP_1, 4),
+        (RXD1_GROUP_2, 2),
+        (RXD1_GROUP_3, 2),
+    ] {
+        if rxd1 & group != 0 {
+            dwords += size;
+        }
+    }
+    if rxd1 & RXD1_GROUP_3 != 0 && rxd1 & RXD1_GROUP_5 != 0 {
+        dwords += 18;
+    }
+    let pad = ((rxd2 & RXD2_HDR_OFFSET_MASK) >> RXD2_HDR_OFFSET_SHIFT) as usize;
+    let at = dwords * 4 + 2 * pad;
+    (frame.len() >= at + FRAME_MIN).then_some(at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +334,7 @@ mod tests {
                     })
                     .collect();
                 if let Ok(rx) = parse(&f, 4, 0xf) {
+                    assert_eq!(header_offset(&f), Some(rx.hdr_gap));
                     assert!(rx.hdr_gap + FRAME_MIN <= f.len());
                 }
             }

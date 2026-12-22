@@ -840,6 +840,61 @@ pub extern "C" fn mtk_wlan_hop_rearm(now: u64, off_at: u64, strikes: u32) -> boo
     hop::rearm(now, off_at, strikes)
 }
 
+/// # Safety
+/// `trail` is one live `mtk_wlan_rx_trail`, `raw` holds `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_rx_trail_refused(
+    trail: *mut mtk_wlan::awdl::rxgap::Trail,
+    raw: *const u8,
+    len: usize,
+    reason: u32,
+    now: u64,
+) -> bool {
+    match unsafe { trail.as_mut() } {
+        Some(t) => t.refused(unsafe { image(raw, len) }, reason, now),
+        None => false,
+    }
+}
+
+/// # Safety
+/// As `mtk_wlan_rx_trail_refused`; `frame` starts at the 802.11 header.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_rx_trail_bar(
+    trail: *mut mtk_wlan::awdl::rxgap::Trail,
+    frame: *const u8,
+    len: usize,
+    now: u64,
+) -> bool {
+    match unsafe { trail.as_mut() } {
+        Some(t) => t.block_ack_request(unsafe { image(frame, len) }, now),
+        None => false,
+    }
+}
+
+/// Cause in the low byte, drop reason in the high byte.
+/// # Safety
+/// `trail` is one live `mtk_wlan_rx_trail`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_rx_trail_cause(
+    trail: *const mtk_wlan::awdl::rxgap::Trail,
+    seq: u16,
+    tid: u8,
+    opened: u64,
+    now: u64,
+) -> u16 {
+    unsafe { trail.as_ref() }.map_or(0, |t| {
+        let (cause, reason) = t.cause(seq, tid, opened, now);
+        u16::from(cause) | u16::from(reason) << 8
+    })
+}
+
+/// # Safety
+/// `frame` holds `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mtk_wlan_rx_gap_inner(last: u16, frame: *const u8, len: usize) -> u16 {
+    mtk_wlan::awdl::rxgap::inner_missing(last, unsafe { image(frame, len) })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn mtk_wlan_hop_visit_limit(ms: u32) -> u32 {
     hop::visit_limit(ms)

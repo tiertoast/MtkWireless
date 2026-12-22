@@ -472,13 +472,21 @@ private:
     struct RxReorderSlot { RxReorderFrame *first, *last; uint64_t received; uint8_t count; };
     struct RxReorder {
         uint8_t peer[6]; uint8_t tid; bool active, started, releasePending; uint16_t head, stored;
-        uint64_t lastRx; RxReorderSlot slots[64];
+        uint64_t lastRx, headAt; RxReorderSlot slots[64];
     } rxReorder[8] = {};
     uint64_t rxReorderSessions = 0, rxReorderInOrder = 0, rxReorderBuffered = 0, rxReorderReleased = 0;
     uint64_t rxReorderTimedOut = 0, rxReorderHolesSkipped = 0, rxReorderWindowSkipped = 0;
     uint64_t rxReorderLate = 0, rxReorderSubframes = 0, rxReorderChainFull = 0, rxReorderResync = 0;
     uint64_t rxReorderAllocFailed = 0, rxReorderMaxHeldUS = 0;
     bool rxReorderBypass = false;
+    // RA80V: the last gaps given up on, published without addresses.
+    // kind 0 timeout, 1 window slide, 2 session end; innerMissing = MSDUs
+    // the AWDL counter says were lost (0 none, 0xffff not known).
+    struct RxGap {
+        uint64_t openedAt; uint32_t sincePreviousUS, sinceVisitUS, waitedUS;
+        uint16_t seq, count, innerMissing; uint8_t kind, cause, reason, tid, channel, reserved;
+    } rxGaps[32] = {};
+    uint64_t rxGapCount = 0;
     void rxReorderStart(const uint8_t*,uint8_t,uint16_t,uint64_t);
     void rxReorderStop(const uint8_t*,uint8_t,uint64_t);
     void rxReorderReset();
@@ -486,6 +494,7 @@ private:
     void rxReorderRelease(RxReorder&,uint64_t);
     void rxReorderDrain(RxReorder&,uint64_t);
     void rxReorderFreeSlot(RxReorderSlot&);
+    void rxReorderNoteGap(const RxReorder&,unsigned,uint8_t,uint64_t);
     bool rxReorderInput(const uint8_t*,size_t,uint8_t,int8_t,uint64_t);
     // 1.0.20: AWDL TX A-MPDU. Unicast data goes out as QoS TID 0 with a
     // per-destination sequence (amtk_awdl_qos: 0 non-QoS as before, 1 QoS,

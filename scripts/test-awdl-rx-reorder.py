@@ -62,6 +62,12 @@ struct AirportMtkAwdlInterface {
     void rxReorderRelease(RxReorder&,uint64_t);
     void rxReorderDrain(RxReorder&,uint64_t);
     void rxReorderFreeSlot(RxReorderSlot&);
+    struct Gap { uint16_t seq; unsigned count; uint8_t kind; uint64_t previous, opened; };
+    std::vector<Gap> gaps;
+    void rxReorderNoteGap(const RxReorder &r,unsigned count,uint8_t kind,uint64_t) {
+        const auto &next=r.slots[(r.head+count)&63];
+        gaps.push_back({r.head,count,kind,r.headAt,next.first ? next.received : 0});
+    }
     bool rxReorderInput(const uint8_t*,size_t,uint8_t,int8_t,uint64_t);
     // Model of receive(): counts the frame, runs the reorder layer exactly
     // as the production data arm does, then "delivers" it.
@@ -128,6 +134,18 @@ int main() {
         // The late MPDU then goes straight to the replay window.
         rx(d,1); expect(d,{0,2,3,1},"late"); assert(d.rxReorderLate==1 && !live);
         rx(d,4); expect(d,{0,2,3,1,4},"resume");
+    }
+    { // RA80V: every gap is noted once, with its neighbours' arrival.
+        AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,0,clockUS);
+        const uint64_t t=clockUS;
+        rx(d,0); clockUS+=10; rx(d,3); clockUS+=100000; d.rxReorderFlush(clockUS);
+        assert(d.gaps.size()==1 && d.gaps[0].seq==1 && d.gaps[0].count==2 && d.gaps[0].kind==0);
+        assert(d.gaps[0].previous==t && d.gaps[0].opened==t+10 && d.rxReorderHolesSkipped==2);
+        rx(d,6); rx(d,4+64+4);  // slides over 4, 5 and then 7, 8
+        assert(d.gaps.size()==3 && d.gaps[1].seq==4 && d.gaps[1].count==2 && d.gaps[1].kind==1 && d.gaps[1].opened);
+        assert(d.gaps[2].seq==7 && d.gaps[2].count==2 && !d.gaps[2].opened && d.rxReorderWindowSkipped==4);
+        d.rxReorderStop(peer,0,clockUS);
+        assert(d.gaps.size()==4 && d.gaps[3].kind==2 && d.gaps[3].seq==9 && !live);
     }
     { // Two holes timing out at different moments.
         AirportMtkAwdlInterface d; d.rxReorderStart(peer,0,100,clockUS);

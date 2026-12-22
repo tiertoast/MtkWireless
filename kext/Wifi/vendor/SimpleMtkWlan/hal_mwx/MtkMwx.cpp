@@ -561,6 +561,8 @@ struct mwx_softc {
         // RA80S: longest visit in ms, and when the current one was sent out.
         uint32_t visitMs;
         uint64_t outAt;
+        // RA80V: when this visit and the one before opened.
+        uint64_t openAt, previousOpenAt;
         // RA80T: keep infrastructure output queued during a visit.
         bool txHold;
         uint64_t txHeldAt;
@@ -586,6 +588,7 @@ struct mwx_softc {
         } stats;
     } sc_hop;
     MtkMwx::AwdlRocTiming sc_awdl_roc_timing;
+    mtk_wlan_rx_trail sc_awdl_rx_trail; // RA80V, under sc_awdl_lock
     uint64_t sc_awdl_roc_pm_blocked;
     uint64_t sc_awdl_roc_events, sc_awdl_roc_grants, sc_awdl_roc_rejected;
     uint64_t sc_awdl_roc_command_results, sc_awdl_roc_command_failed, sc_awdl_roc_command_malformed;
@@ -935,6 +938,10 @@ struct mwx_softc {
 	uint32_t		sc_rx_pkt_normal;
 	uint32_t		sc_rx_pkt_unknown;
 	uint32_t		sc_rx_fill_fail;
+	/* RA80V: parts of sc_rx_fill_fail, and a ring slot without buffer. */
+	uint32_t		sc_rx_refused[11];
+	uint32_t		sc_rx_dma_index, sc_rx_dma_oversize;
+	uint32_t		sc_rx_dma_partial, sc_rx_dma_nobuf;
 	uint32_t		sc_rx_delivered;
 	uint32_t		sc_rx_ctl;
 	uint32_t		sc_rx_bar;
@@ -1108,6 +1115,7 @@ static uint64_t mwx_awdl_now();
 static bool mwx_awdl_channel_allowed(mwx_softc *,uint8_t);
 static_assert(sizeof(mtk_wlan_hop_refusals)==19 && sizeof(mtk_wlan_hop_decision)==8 &&
     offsetof(mtk_wlan_hop_decision,reason)==5,"hop admission ABI");
+static_assert(sizeof(mtk_wlan_rx_trail)==32*16+4*14,"rx trail ABI");
 static_assert(sizeof(mtk_wlan_hop_clock)==16 && offsetof(mtk_wlan_hop_clock,phase)==12 &&
     offsetof(mtk_wlan_hop_clock,budget_ms)==13,
     "hop clock ABI");
@@ -2753,8 +2761,16 @@ mwx_rx(struct mwx_softc *sc, struct mbuf *m, struct mbuf_list *ml)
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_CTL) {
 		sc->sc_rx_ctl++;
 		if ((wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK) ==
-		    IEEE80211_FC0_SUBTYPE_BAR)
+		    IEEE80211_FC0_SUBTYPE_BAR) {
 			sc->sc_rx_bar++;
+			if (sc->sc_awdl_enabled) {
+				IOLockLock(sc->sc_awdl_lock);
+				mtk_wlan_rx_trail_bar(&sc->sc_awdl_rx_trail,
+				    mtod(m, const uint8_t *), mbuf_len(m),
+				    mwx_awdl_now());
+				IOLockUnlock(sc->sc_awdl_lock);
+			}
+		}
 	}
 
 	{
@@ -4825,6 +4841,7 @@ mwx_dma_rx_dequeue(struct mwx_softc *sc, struct mwx_queue *q,
 	if (!mtk_wlan_dma_hw_index(mwx_read(sc, q->mq_regbase + MT_DMA_DMA_IDX),
 	    q->mq_count, &hw)) {
 		sc->sc_rx_fill_fail++;
+		sc->sc_rx_dma_index++;
 		return;
 	}
 	last = hw;
@@ -4843,8 +4860,10 @@ mwx_dma_rx_dequeue(struct mwx_softc *sc, struct mwx_queue *q,
 		desc = &q->mq_desc[idx];
 
 		/* A slot that could not be refilled holds no buffer. */
-		if (md->md_mbuf == NULL)
+		if (md->md_mbuf == NULL) {
+			sc->sc_rx_dma_nobuf++;
 			break;
+		}
 
 		/* only buf0 is used on RX rings */
 		ctrl = le32toh(desc->ctrl);
@@ -4883,6 +4902,7 @@ mwx_dma_rx_dequeue(struct mwx_softc *sc, struct mwx_queue *q,
 			if (bad) {
 				m_freem(m0);
 				sc->sc_rx_fill_fail++;
+				sc->sc_rx_dma_oversize++;
 			} else {
 				ml_enqueue(ml, m0);
 			}
@@ -4906,6 +4926,7 @@ mwx_dma_rx_dequeue(struct mwx_softc *sc, struct mwx_queue *q,
 	if (m0 != NULL) {
 		m_freem(m0);
 		sc->sc_rx_fill_fail++;
+		sc->sc_rx_dma_partial++;
 	}
 
 	bus_dmamap_sync(sc->sc_dmat, q->mq_map, 0, q->mq_map->dm_mapsize,
@@ -8492,6 +8513,17 @@ mt7921_mac_fill_rx(struct mwx_softc *sc, struct mbuf *m,
 	if (drop != MTK_WLAN_RX_OK) {
 		int rv = drop == MTK_WLAN_RX_MAX_LEN ? -EINVAL : -1;
 
+		/* RA80V: remember a refused AWDL frame by its sequence. */
+		if (drop < nitems(sc->sc_rx_refused))
+			sc->sc_rx_refused[drop]++;
+		if (sc->sc_awdl_enabled) {
+			IOLockLock(sc->sc_awdl_lock);
+			mtk_wlan_rx_trail_refused(&sc->sc_awdl_rx_trail,
+			    mtod(m, const uint8_t *), mbuf_len(m), drop,
+			    mwx_awdl_now());
+			IOLockUnlock(sc->sc_awdl_lock);
+		}
+
 		if (drop == MTK_WLAN_RX_ICV) {
 			ic->ic_stats.is_rx_decryptcrc++;
 		} else if (drop == MTK_WLAN_RX_TKIP_MIC) {
@@ -10323,6 +10355,15 @@ MtkMwx::publishHealthDiagnostics()
     mwxController()->setProperty("MTKWiFiRxNormalPackets", com->sc_rx_pkt_normal, 32);
     mwxController()->setProperty("MTKWiFiRxNormalMCUPackets", com->sc_rx_pkt_normal_mcu, 32);
     mwxController()->setProperty("MTKWiFiRxFillFail", com->sc_rx_fill_fail, 32);
+    // RA80V: refused frames by reason, and the DMA ring's own losses.
+    mwxController()->setProperty("MTKWiFiRxRefused", com->sc_rx_refused, sizeof(com->sc_rx_refused));
+    mwxController()->setProperty("MTKWiFiRxDmaIndex", com->sc_rx_dma_index, 32);
+    mwxController()->setProperty("MTKWiFiRxDmaOversize", com->sc_rx_dma_oversize, 32);
+    mwxController()->setProperty("MTKWiFiRxDmaPartial", com->sc_rx_dma_partial, 32);
+    mwxController()->setProperty("MTKWiFiRxDmaNoBuffer", com->sc_rx_dma_nobuf, 32);
+    mwxController()->setProperty("MTKWiFiRxBar", com->sc_rx_bar, 32);
+    mwxController()->setProperty("MTKAWDLRxTrailRefused", com->sc_awdl_rx_trail.refused, sizeof(com->sc_awdl_rx_trail.refused));
+    mwxController()->setProperty("MTKAWDLRxTrailPlaced", com->sc_awdl_rx_trail.placed, 32);
     mwxController()->setProperty("MTKWiFiMCUTimeouts", com->sc_mcu_timeouts, 32);
     mwxController()->setProperty("MTKWiFiLastMCUCmd", com->sc_last_mcu_cmd, 32);
     mwxController()->setProperty("MTKWiFiAutoResetEnabled",
@@ -11882,6 +11923,7 @@ static void mwx_hop_worker(void *arg)
         if(action==MTK_HOP_OPEN) {
             if(r.grant(t.token,t.channel,h.clock.dwell_ms,now)) {
                 t.grantAtUS=now;
+                h.previousOpenAt=h.openAt; h.openAt=now;
                 h.txChannel=t.channel;
                 ++h.stats.out;
             } else h.cancel=true;
@@ -12889,6 +12931,20 @@ static int mwx_awdl_abort(mwx_softc *sc)
 void MtkMwx::awdlNoteDataRx()
 {
     if(com) com->sc_ic.ic_awdl_data_at=mtk_join_now();
+}
+
+// RA80V: what is known about an MPDU the reorder buffer gave up on.
+uint16_t MtkMwx::awdlRxGapCause(uint16_t seq,uint8_t tid,uint64_t opened,uint32_t *sinceVisitUS)
+{
+    *sinceVisitUS=0xffffffffu;
+    if(!com || !com->sc_awdl_lock) return MTK_GAP_UNSEEN;
+    IOLockLock(com->sc_awdl_lock);
+    const auto &h=com->sc_hop;
+    const uint64_t open=h.openAt && h.openAt<=opened ? h.openAt : h.previousOpenAt;
+    if(open && open<=opened && opened-open<1000000) *sinceVisitUS=uint32_t(opened-open);
+    const uint16_t cause=mtk_wlan_rx_trail_cause(&com->sc_awdl_rx_trail,seq,tid,opened,mwx_awdl_now());
+    IOLockUnlock(com->sc_awdl_lock);
+    return cause;
 }
 
 void MtkMwx::awdlNotePeer()

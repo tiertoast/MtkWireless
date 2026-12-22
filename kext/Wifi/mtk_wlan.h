@@ -105,6 +105,16 @@ bool mtk_wlan_hop_reason_ok(uint8_t);
 // Longest direct visit in ms (100-450, otherwise 300 since RA80U).
 uint32_t mtk_wlan_hop_visit_limit(uint32_t);
 bool mtk_wlan_hop_rearm(uint64_t, uint64_t, uint32_t);
+/* RA80V: trail of refused AWDL frames and BARs (awdl/rxgap.rs). */
+typedef struct {
+    struct { uint64_t at; uint16_t seq; uint8_t tid, kind, reason, reserved[3]; } events[32];
+    uint32_t next, bars, refused[11], placed;
+} mtk_wlan_rx_trail;
+enum { MTK_GAP_UNSEEN=0, MTK_GAP_REFUSED=1, MTK_GAP_PEER_BAR=2 };
+bool mtk_wlan_rx_trail_refused(mtk_wlan_rx_trail *, const uint8_t *, size_t, uint32_t, uint64_t);
+bool mtk_wlan_rx_trail_bar(mtk_wlan_rx_trail *, const uint8_t *, size_t, uint64_t);
+uint16_t mtk_wlan_rx_trail_cause(const mtk_wlan_rx_trail *, uint16_t, uint8_t, uint64_t, uint64_t);
+uint16_t mtk_wlan_rx_gap_inner(uint16_t, const uint8_t *, size_t);
 // RA80Q: last argument = firmware switch reason (0 normal, 4 MCC, 9 bypass DPD).
 bool mtk_wlan_hop_build(uint8_t (*)[76], uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 uint8_t mtk_wlan_hop_reply(uint8_t, uint8_t, const uint8_t *, size_t);
