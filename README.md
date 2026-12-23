@@ -10,6 +10,12 @@ Wi-Fi and Bluetooth for MediaTek MT7921 / MT7922 cards on macOS 26 Tahoe
 (OpenCore, Intel x86_64). The protocol logic is written in Rust; C++ is kept
 for the IOKit, USB and Lilu glue.
 
+> **About this fork.** It adds faster AirDrop on MT7922: 57-72 MB/s from an
+> iPhone 17 Pro with the access point on channel 44. On other channels it is
+> much slower. Results, open problems and the experimental branch:
+> [AirDrop on MT7922: status](docs/AIRDROP-MT7922-STATUS.md). Builds:
+> [releases of this fork](https://github.com/tiertoast/MtkWireless/releases).
+
 The project ships two kexts that work independently of each other:
 
 | Kext | What it does | Depends on | License |
@@ -91,7 +97,7 @@ Details and all boot arguments: [docs/BLUETOOTH.md](docs/BLUETOOTH.md),
 
 | Feature | Status | Notes |
 |---|---|---|
-| AirDrop, both directions, iOS 16–27 | Works | About 4 MB/s average iPhone → Mac. [Measurements](docs/AIRDROP-PERFORMANCE.md) |
+| AirDrop, both directions, iOS 16–27 | Works | About 4 MB/s average iPhone → Mac upstream. This fork on MT7922: [status](docs/AIRDROP-MT7922-STATUS.md). [Measurements](docs/AIRDROP-PERFORMANCE.md) |
 | Handoff, Universal Clipboard, AirPlay to Mac | Works | |
 | Instant Hotspot (same iCloud account or Family) | Works | 25G332 or newer. [How it was diagnosed](docs/INSTANT-HOTSPOT.md) |
 | iPhone Mirroring | Experimental | Only with [Mirra](https://github.com/eiyuumiru/Mirra), see below |
